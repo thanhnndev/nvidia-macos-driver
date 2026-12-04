@@ -851,7 +851,10 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
         p = _subPlaced; o = _heapOffset; _subPlaced = NO;
     }
     // The range is reusable once the command buffers committed so far are done with it (nvmtl_grace.h), not at once.
-    if (c) nvmtl_grace_run(^{ if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }, 0);
+    // The space counts as free at once (Metal: aliasable memory is reusable right away, and a tight heap must not
+    // refuse the next resource); only the range itself waits for the GPU (nvmtl_grace.h), so a placement that would
+    // land on it takes the fresh-memory fallback meanwhile.
+    if (c) { [h nvmtlReleaseSubAllocation:c]; if (p) nvmtl_grace_run(^{ [h nvmtlGiveRange:o length:c]; }, 0); }
 }
 - (id<MTLBuffer>)remoteStorageBuffer { return nil; }
 - (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)d { return nil; }
@@ -878,13 +881,14 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     _subHeap = nil; _subCharge = 0; _subPlaced = NO;
     void (^const d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
     void *const dp = _hostPtr ?: b.map; const NSUInteger dl = (NSUInteger)(_hostLen ?: b.size);
+    if (h) [h nvmtlReleaseSubAllocation:c];   // the heap's space is free at once; its range waits below
     if (!bpk && !b.buf && !sh.buf && !h && !d) return;
     nvmtl_grace_run(^{
         nvk_buffer bb = b, ss = sh;
         for (uint32_t k = 0; k < nbpk; k++) nvmtl_vk_image_destroy(&bpk[k].img);
         free(bpk);
         nvmtl_vk_buffer_retire(&bb); if (ss.buf) nvmtl_vk_buffer_retire(&ss);
-        if (h) { if (placed && c) [h nvmtlGiveRange:off length:c]; [h nvmtlReleaseSubAllocation:c]; }
+        if (h && placed && c) [h nvmtlGiveRange:off length:c];
         (void)ph;
         if (d) d(dp, dl);
     }, b.size + sh.size); }
@@ -1223,6 +1227,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     const BOOL hpark = root && _parkable && h && img.img, bpark = root && _bparkable && bb && img.img,
                dpark = root && _dparkable && !hasSurf && !h && !bb && img.img;
     _subHeap = nil; _subCharge = 0; _subPlaced = NO;
+    if (h) [h nvmtlReleaseSubAllocation:c];   // the heap's space is free at once; its range waits below
     nvmtl_grace_run(^{
         nvk_image i = img, t = twin; nvk_buffer v = vram, ho = host; nvmtl_tkey kk = key;
         if (sdv) nvmtl_vk_image_view_destroy(sdv);
@@ -1238,7 +1243,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
         if (vramOn) nvmtl_vk_buffer_destroy(&v);
         if (hostOn) nvmtl_vk_buffer_destroy(&ho);
         if (surf) CFRelease(surf);
-        if (h) { if (placed && c) [h nvmtlGiveRange:off length:c]; [h nvmtlReleaseSubAllocation:c]; }
+        if (h && placed && c) [h nvmtlGiveRange:off length:c];
     }, root ? img.alloc : 0);
 }
 - (BOOL)nvmtlSurfaceCopyable {
@@ -1417,7 +1422,10 @@ void nvmtl_frame_stats_surfin(uint64_t ns, size_t bytes) {
         p = _subPlaced; o = _heapOffset; _subPlaced = NO;
     }
     // The range is reusable once the command buffers committed so far are done with it (nvmtl_grace.h), not at once.
-    if (c) nvmtl_grace_run(^{ if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }, 0);
+    // The space counts as free at once (Metal: aliasable memory is reusable right away, and a tight heap must not
+    // refuse the next resource); only the range itself waits for the GPU (nvmtl_grace.h), so a placement that would
+    // land on it takes the fresh-memory fallback meanwhile.
+    if (c) { [h nvmtlReleaseSubAllocation:c]; if (p) nvmtl_grace_run(^{ [h nvmtlGiveRange:o length:c]; }, 0); }
 }
 - (MTLTextureUsage)usage { if (_usage) return (MTLTextureUsage)_usage; if (_parent) return [_parent usage]; return MTLTextureUsageShaderRead; }
 - (id<MTLBuffer>)buffer { return _backBuf ? _backBuf : _parent ? [_parent buffer] : nil; }
@@ -3694,6 +3702,13 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     h->_fr[0] = 0; h->_fr[1] = size; h->_nfr = 1; h->_backed = YES;
     atomic_fetch_add(&gHABacked, 1); atomic_fetch_add(&gHABackedBytes, size);
 }
+// _used changes on app threads and on nvmtl.grace: every access is atomic.
+static inline NSUInteger nvmtl_heap_used(NVMTLHeap *h) { return __atomic_load_n(&h->_used, __ATOMIC_ACQUIRE); }
+static inline void nvmtl_heap_used_add(NVMTLHeap *h, NSUInteger n) { __atomic_fetch_add(&h->_used, n, __ATOMIC_ACQ_REL); }
+static inline void nvmtl_heap_used_max(NVMTLHeap *h, NSUInteger v) {
+    NSUInteger cur = __atomic_load_n(&h->_used, __ATOMIC_ACQUIRE);
+    while (v > cur && !__atomic_compare_exchange_n(&h->_used, &cur, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+}
 @implementation NVMTLHeap
 - (void)nvmtlGiveRange:(NSUInteger)off length:(NSUInteger)len {
     const char *why = nvmtl_heap_give(self, off, len);
@@ -3710,7 +3725,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     NSUInteger off = nvmtl_heap_take(self, charge, al);
     if (off == NSUIntegerMax) {
         nvlog("heap alias: no free range of %lu (align %lu) in a %lu-byte heap with %lu charged - legacy path",
-              (unsigned long)charge, (unsigned long)al, (unsigned long)_size, (unsigned long)_used);
+              (unsigned long)charge, (unsigned long)al, (unsigned long)_size, (unsigned long)nvmtl_heap_used(self));
         return nil;
     }
     NVMTLBuffer *b = [NVMTLBuffer new];
@@ -3721,7 +3736,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
         nvlog("heap alias: bind of %lu at %lu FAILED - legacy path%s%s", (unsigned long)len, (unsigned long)off, why ? "; range kept out: " : "", why ? why : "");
         return nil;
     }
-    b->_subHeap = self; b->_subCharge = charge; b->_subPlaced = YES; b->_heapOffset = off; _used += charge;
+    b->_subHeap = self; b->_subCharge = charge; b->_subPlaced = YES; b->_heapOffset = off; nvmtl_heap_used_add(self, charge);
     atomic_fetch_add(&gHAPlaced, 1); atomic_fetch_add(&gHALive, charge);
     nvmtl_heap_census("placed");
     return b;
@@ -3731,7 +3746,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSUInteger)size { return _size; }
-- (NSUInteger)usedSize { return _used; }
+- (NSUInteger)usedSize { return nvmtl_heap_used(self); }
 - (NSUInteger)currentAllocatedSize { return _size; }
 - (MTLStorageMode)storageMode { return _storage; }
 - (MTLCPUCacheMode)cpuCacheMode { return _cache; }
@@ -3751,7 +3766,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
     if (nvmtl_vk_buffer_create_placed(len, &_hm, off, &b->_b)) { nvlog("heap newBufferWithLength:%lu offset:%lu FAILED", (unsigned long)len, (unsigned long)off); return nil; }
-    b->_heap = self; b->_heapOffset = off; if (off + len > _used) _used = off + len;
+    b->_heap = self; b->_heapOffset = off; nvmtl_heap_used_max(self, off + len);
     nvlog("heap newBufferWithLength:%lu offset:%lu -> %p", (unsigned long)len, (unsigned long)off, (__bridge void *)b);
     return b;
 }
@@ -3784,20 +3799,20 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)s { return nvmtl_purge(&_purge, s); }
 - (void)nvmtlReleaseSubAllocation:(NSUInteger)bytes {
-    if (bytes > _used) {
-        nvlog("heap release %lu but only %lu charged - accounting underflow, clamped to 0", (unsigned long)bytes, (unsigned long)_used);
-        _used = 0; return;
-    }
-    _used -= bytes;
+    NSUInteger cur = nvmtl_heap_used(self), nv;
+    do {
+        nv = bytes > cur ? 0 : cur - bytes;
+    } while (!__atomic_compare_exchange_n(&_used, &cur, nv, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (bytes > cur) nvlog("heap release %lu but only %lu charged - accounting underflow, clamped to 0", (unsigned long)bytes, (unsigned long)cur);
 }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a {
-    NSUInteger left = _size > _used ? _size - _used : 0;
+    NSUInteger left = _size > nvmtl_heap_used(self) ? _size - nvmtl_heap_used(self) : 0;
     return (a > 1 && left % a) ? left - (left % a) : left;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
     NSUInteger charge = [_dev heapBufferSizeAndAlignWithLength:len options:opt].size;
     if (charge < len) charge = len;
-    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newBufferWithLength:%lu (charge %lu) — only %lu left of %lu", (unsigned long)len, (unsigned long)charge, (unsigned long)(_size > _used ? _size - _used : 0), (unsigned long)_size); return nil; }
+    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newBufferWithLength:%lu (charge %lu) — only %lu left of %lu", (unsigned long)len, (unsigned long)charge, (unsigned long)(_size > nvmtl_heap_used(self) ? _size - nvmtl_heap_used(self) : 0), (unsigned long)_size); return nil; }
     if (_backed) { id<MTLBuffer> pb = [self nvmtlPlacedBuffer:len options:opt charge:charge]; if (pb) return pb;
                    atomic_fetch_add(&gHAFallback, 1); nvmtl_heap_census("fallback"); }
     gZeroSkip = 1; id<MTLBuffer> b = [_dev newBufferWithLength:len options:opt]; gZeroSkip = 0;
@@ -3806,20 +3821,20 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
         static int said; if (said++ < 2) nvlog("heap sub-allocation is a %s, not ours — UNCHARGED, usedSize will under-report", [NSStringFromClass([(id)b class]) UTF8String]);
         return b;
     }
-    NVMTLBuffer *nb = (NVMTLBuffer *)b; nb->_subHeap = self; nb->_subCharge = charge; _used += charge;
+    NVMTLBuffer *nb = (NVMTLBuffer *)b; nb->_subHeap = self; nb->_subCharge = charge; nvmtl_heap_used_add(self, charge);
     return b;
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
     NSUInteger charge = [_dev heapAccelerationStructureSizeAndAlignWithSize:size].size;
     if (charge < size) charge = size;
-    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newAccelerationStructureWithSize:%lu (charge %lu) - only %lu left of %lu", (unsigned long)size, (unsigned long)charge, (unsigned long)(_size > _used ? _size - _used : 0), (unsigned long)_size); return nil; }
+    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newAccelerationStructureWithSize:%lu (charge %lu) - only %lu left of %lu", (unsigned long)size, (unsigned long)charge, (unsigned long)(_size > nvmtl_heap_used(self) ? _size - nvmtl_heap_used(self) : 0), (unsigned long)_size); return nil; }
     id<MTLAccelerationStructure> as = [_dev newAccelerationStructureWithSize:size];
     if (!as) return nil;
     if (![(id)as isKindOfClass:[NVMTLAccelerationStructure class]]) {
         static int said; if (said++ < 2) nvlog("heap structure is a %s, not ours - UNCHARGED, usedSize will under-report", [NSStringFromClass([(id)as class]) UTF8String]);
         return as;
     }
-    NVMTLAccelerationStructure *na = (NVMTLAccelerationStructure *)as; na->_subHeap = self; na->_subCharge = charge; _used += charge;
+    NVMTLAccelerationStructure *na = (NVMTLAccelerationStructure *)as; na->_subHeap = self; na->_subCharge = charge; nvmtl_heap_used_add(self, charge);
     nvlog("heap newAccelerationStructureWithSize:%lu (charge %lu) -> %p", (unsigned long)size, (unsigned long)charge, (__bridge void *)na);
     return as;
 }
@@ -3835,7 +3850,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     NVMTLAccelerationStructure *a = [NVMTLAccelerationStructure new];
     a->_storage = MTLStorageModePrivate;
     if (nvmtl_vk_buffer_create_placed(len, &_hm, off, &a->_b)) { nvlog("heap newAccelerationStructureWithSize:%lu offset:%lu FAILED", (unsigned long)size, (unsigned long)off); return nil; }
-    a->_heap = self; a->_heapOffset = off; if (off + len > _used) _used = off + len;
+    a->_heap = self; a->_heapOffset = off; nvmtl_heap_used_max(self, off + len);
     nvlog("heap newAccelerationStructureWithSize:%lu offset:%lu -> %p", (unsigned long)size, (unsigned long)off, (__bridge void *)a);
     return a;
 }
@@ -3869,7 +3884,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
         off = nvmtl_heap_take(self, charge, al);
         if (off == NSUIntegerMax) {
             static int said; if (said++ < 4) nvlog("heap texture: no free range of %lu (align %lu) in a %lu-byte heap with %lu charged - legacy path",
-                                                   (unsigned long)charge, (unsigned long)al, (unsigned long)_size, (unsigned long)_used);
+                                                   (unsigned long)charge, (unsigned long)al, (unsigned long)_size, (unsigned long)nvmtl_heap_used(self));
             return nil; }
         if (nvmtl_vk_image_create_typed_placed(w, hh, vkf, bpp, a8, mips, wantStex, type, layers, &_hm, off, &t->_i)
             || !nvmtl_vk_image_placed_fits(&t->_i, charge)) {
@@ -3885,7 +3900,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage != 0;
     t->_subHeap = self; t->_subCharge = len; t->_subPlaced = YES; t->_heapOffset = off;
     t->_parkable = !noRecycle; memcpy(t->_pkey, key, sizeof key); t->_pkLen = len;
-    _used += len;
+    nvmtl_heap_used_add(self, len);
     atomic_fetch_add(&gHAPlaced, 1); atomic_fetch_add(&gHALive, len);
     atomic_fetch_add(rec ? &gHTRecycled : &gHTPlaced, 1); nvmtl_heaptex_census(rec ? "recycled" : "placed");
     return t;
@@ -3903,7 +3918,7 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
         static int said; if (said++ < 2) nvlog("heap sub-allocation is a %s, not ours — UNCHARGED, usedSize will under-report", [NSStringFromClass([(id)t class]) UTF8String]);
         return t;
     }
-    NVMTLTexture *nt = (NVMTLTexture *)t; nt->_subHeap = self; nt->_subCharge = charge; _used += charge;
+    NVMTLTexture *nt = (NVMTLTexture *)t; nt->_subHeap = self; nt->_subCharge = charge; nvmtl_heap_used_add(self, charge);
     return t;
 }
 @end

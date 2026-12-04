@@ -1,6 +1,6 @@
 // Freed-resource grace test (nvmtl_grace.h): resources released by the app while the GPU still uses them.
 //   xcrun clang -fobjc-arc -framework Foundation -framework Metal -framework IOKit tests/heapgrace_test.m -o /tmp/heapgrace_test
-//   NVMTL_LOG_PATH=<log> NM_TEST_PLUGIN=<out>/NVMTLDriver /tmp/heapgrace_test          -> "ok 5/5", rc 0
+//   NVMTL_LOG_PATH=<log> NM_TEST_PLUGIN=<out>/NVMTLDriver /tmp/heapgrace_test          -> "ok 7/7", rc 0
 //   NVMTL_BUFFER_GRACE=0 (same)                                                         -> the old behaviour, FAILs
 // A slow kernel (HEAPGRACE_ITERS loop rounds per thread, default 400000) writes through a pointer it reads from an
 // argument buffer, so the command buffer itself does not list the target. While it runs the test:
@@ -15,7 +15,11 @@
 //    kernel writes it; texture B with the same descriptor is made at once and filled with 0xAA. The image park must not
 //    hand B A's image before the GPU is done: after completion B is still all 0xAA.
 //  5 heap texture: the same with A and B placed in one heap (heap park and range give-back).
-//  "ok 5/5". NVMTL_BUFFER_GRACE=0 fails 1 and 2. 4 and 5 pass either way on this plugin: a texture reached through its
+//  6 tight heap, makeAliasable: a heap sized for exactly one buffer; A (in use by the kernel) is made aliasable and B is
+//    made from the heap at once. B must not be nil (the space is free at once, Metal), and must not be A's range while
+//    the GPU still writes it (it takes fresh memory until then): after completion B is still all 0xAA.
+//  7 tight heap, release: the same with A released instead of made aliasable.
+//  "ok 7/7". NVMTL_BUFFER_GRACE=0 fails 1, 2, 6 and 7 (B lands on A's range). 4 and 5 pass either way on this plugin: a texture reached through its
 //  gpuResourceID is already held by the plugin until the command buffer completes (case 4 prints "still alive"), so
 //  texture grace covers the paths without that hold (heap-only reach, unretained bindings); 4a checks the kernel writes.
 #import <Metal/Metal.h>
@@ -238,11 +242,36 @@ int main(void) { @autoreleasepool {
         printf("5 heap texture: %u of %u texels of B overwritten by A's kernel, cb status %ld -> %s\n", bad, TW * TW, (long)cb.status, pass ? "ok" : "FAIL");
         ok += pass;
     }
+    // 6 and 7: tight heap
+    for (int mode = 0; mode < 2; mode++) {
+        const MTLSizeAndAlign sa = [d heapBufferSizeAndAlignWithLength:LEN options:MTLResourceStorageModeShared];
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.storageMode = MTLStorageModeShared; hd.size = sa.size; hd.type = MTLHeapTypeAutomatic;
+        id<MTLHeap> heap = [d newHeapWithDescriptor:hd];
+        id<MTLBuffer> b = nil, a2 = nil; id<MTLCommandBuffer> cb; uint64_t aAddr = 0;
+        @autoreleasepool {
+            id<MTLBuffer> a = [heap newBufferWithLength:LEN options:MTLResourceStorageModeShared];
+            if (!a) { printf("%d tight heap: no buffer A\n", 6 + mode); return 14; }
+            aAddr = a.gpuAddress;
+            cb = launch(q, argsFor(d, a), iters, heap);
+            if (mode == 0) { [a makeAliasable]; a2 = a; } else a = nil;   // 6 keeps the object, 7 lets go of it
+            b = [heap newBufferWithLength:LEN options:MTLResourceStorageModeShared];
+            if (b) memset(b.contents, 0xAA, LEN);
+        }
+        [cb waitUntilCompleted];
+        unsigned bad = 0;
+        if (b) { const uint32_t *w = b.contents; for (unsigned i = 0; i < N; i++) if (w[i] != 0xAAAAAAAAu) bad++; }
+        const BOOL pass = b && bad == 0 && cb.status == MTLCommandBufferStatusCompleted;
+        printf("%d tight heap, %s: B %s%s, %u of %u words of B overwritten by the GPU, cb status %ld -> %s\n", 6 + mode,
+               mode == 0 ? "makeAliasable" : "release", b ? "made" : "NIL", b ? (b.gpuAddress == aAddr ? " on A's range" : " elsewhere") : "",
+               bad, N, (long)cb.status, pass ? "ok" : "FAIL");
+        ok += pass; (void)a2;
+    }
     struct timespec ts = { 1, 0 }; nanosleep(&ts, NULL);   // deferred teardowns run on nvmtl.grace
     void (*stats)(uint64_t *) = (void (*)(uint64_t *))dlsym(h, "nvmtl_grace_stats");
     if (stats) { uint64_t s[6]; stats(s);
         printf("grace: %llu waiting, %llu cbs in flight, %llu deferred, %llu ran later, %llu ran at once\n",
                s[0], s[1], s[2], s[3], s[4]); }
-    printf("%s %d/5\n", ok == 5 ? "ok" : "FAIL", ok);
-    return ok == 5 ? 0 : 11;
+    printf("%s %d/7\n", ok == 7 ? "ok" : "FAIL", ok);
+    return ok == 7 ? 0 : 11;
 } }
