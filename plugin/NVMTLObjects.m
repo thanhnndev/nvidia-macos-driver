@@ -3705,6 +3705,8 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 // _used changes on app threads and on nvmtl.grace: every access is atomic.
 static inline NSUInteger nvmtl_heap_used(NVMTLHeap *h) { return __atomic_load_n(&h->_used, __ATOMIC_ACQUIRE); }
 static inline void nvmtl_heap_used_add(NVMTLHeap *h, NSUInteger n) { __atomic_fetch_add(&h->_used, n, __ATOMIC_ACQ_REL); }
+// _size minus _used from ONE load: two loads could straddle a change and wrap
+static inline NSUInteger nvmtl_heap_left(NVMTLHeap *h) { const NSUInteger u = nvmtl_heap_used(h); return h->_size > u ? h->_size - u : 0; }
 static inline void nvmtl_heap_used_max(NVMTLHeap *h, NSUInteger v) {
     NSUInteger cur = __atomic_load_n(&h->_used, __ATOMIC_ACQUIRE);
     while (v > cur && !__atomic_compare_exchange_n(&h->_used, &cur, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
@@ -3806,13 +3808,13 @@ static inline void nvmtl_heap_used_max(NVMTLHeap *h, NSUInteger v) {
     if (bytes > cur) nvlog("heap release %lu but only %lu charged - accounting underflow, clamped to 0", (unsigned long)bytes, (unsigned long)cur);
 }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)a {
-    NSUInteger left = _size > nvmtl_heap_used(self) ? _size - nvmtl_heap_used(self) : 0;
+    NSUInteger left = nvmtl_heap_left(self);
     return (a > 1 && left % a) ? left - (left % a) : left;
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
     NSUInteger charge = [_dev heapBufferSizeAndAlignWithLength:len options:opt].size;
     if (charge < len) charge = len;
-    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newBufferWithLength:%lu (charge %lu) — only %lu left of %lu", (unsigned long)len, (unsigned long)charge, (unsigned long)(_size > nvmtl_heap_used(self) ? _size - nvmtl_heap_used(self) : 0), (unsigned long)_size); return nil; }
+    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newBufferWithLength:%lu (charge %lu) — only %lu left of %lu", (unsigned long)len, (unsigned long)charge, (unsigned long)(nvmtl_heap_left(self)), (unsigned long)_size); return nil; }
     if (_backed) { id<MTLBuffer> pb = [self nvmtlPlacedBuffer:len options:opt charge:charge]; if (pb) return pb;
                    atomic_fetch_add(&gHAFallback, 1); nvmtl_heap_census("fallback"); }
     gZeroSkip = 1; id<MTLBuffer> b = [_dev newBufferWithLength:len options:opt]; gZeroSkip = 0;
@@ -3827,7 +3829,7 @@ static inline void nvmtl_heap_used_max(NVMTLHeap *h, NSUInteger v) {
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
     NSUInteger charge = [_dev heapAccelerationStructureSizeAndAlignWithSize:size].size;
     if (charge < size) charge = size;
-    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newAccelerationStructureWithSize:%lu (charge %lu) - only %lu left of %lu", (unsigned long)size, (unsigned long)charge, (unsigned long)(_size > nvmtl_heap_used(self) ? _size - nvmtl_heap_used(self) : 0), (unsigned long)_size); return nil; }
+    if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newAccelerationStructureWithSize:%lu (charge %lu) - only %lu left of %lu", (unsigned long)size, (unsigned long)charge, (unsigned long)(nvmtl_heap_left(self)), (unsigned long)_size); return nil; }
     id<MTLAccelerationStructure> as = [_dev newAccelerationStructureWithSize:size];
     if (!as) return nil;
     if (![(id)as isKindOfClass:[NVMTLAccelerationStructure class]]) {
