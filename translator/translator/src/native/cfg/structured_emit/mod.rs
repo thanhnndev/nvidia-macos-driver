@@ -1,5 +1,5 @@
 use super::blocks::{
-    block_successors, conditional_branch_targets, index_branch_merges_by_header, synthetic_block,
+    block_has_successor, block_successors, conditional_branch_targets, index_branch_merges_by_header, synthetic_block,
 };
 use super::graph::block_dominators;
 use super::loopforest::{

@@ -80,15 +80,36 @@ impl Cfg {
     }
 
     pub(in crate::native) fn dominators(&self) -> Dominators {
-        let (idom, intervals) = named_dominators(&self.order, |name| {
+        let names: Vec<&str> = self.order.iter().map(String::as_str).collect();
+        dense_dominators(&names, |name| {
             self.successors.get(name).map(Vec::as_slice).unwrap_or(&[])
-        });
-        Dominators {
-            idom,
-            intervals,
-            pass_throughs: HashMap::default(),
-        }
+        })
     }
+}
+
+/// The block dominators of `order` (block names, entry first) as a [`Dominators`]: the same result as
+/// [`named_dominators`], held in index form (one name arena, a hash -> index map and per-index idom / interval
+/// arrays) instead of two String-keyed maps. `analyze` / `Cfg::dominators` run thousands of times per large
+/// RenderBox shader; the two maps were most of that time.
+pub(in crate::native) fn dense_dominators<'a, S: AsRef<str> + 'a>(
+    order: &[&str],
+    successors: impl Fn(&str) -> &'a [S],
+) -> Dominators {
+    let mut index: HashMap<&str, usize> = HashMap::default();
+    index.reserve(order.len());
+    for (position, name) in order.iter().enumerate() {
+        index.insert(name, position);
+    }
+    let dense: Vec<Vec<usize>> = order
+        .iter()
+        .map(|name| {
+            successors(name)
+                .iter()
+                .filter_map(|target| index.get(target.as_ref()).copied())
+                .collect()
+        })
+        .collect();
+    Dominators::from_dense(order, index.len() != order.len(), &dense)
 }
 
 pub(in crate::native) fn block_dominators(blocks: &[BodyBlock]) -> Dominators {
@@ -132,12 +153,117 @@ pub(super) fn named_dominators<'a>(
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::native) struct Dominators {
-    idom: HashMap<String, String>,
-    intervals: HashMap<String, (usize, usize)>,
+    /// Block names back to back; `spans[i]` is block i's name.
+    names: String,
+    spans: Vec<(u32, u32)>,
+    /// Fx hash of a name -> its block index (verified against `names` on every lookup).
+    index: HashMap<u64, u32>,
+    /// Names whose hash another name already took (rare): name -> block index.
+    collided: HashMap<String, u32>,
+    /// Immediate dominator per block (`NONE` = unreachable; the entry is its own).
+    parent: Vec<u32>,
+    /// Dominator-tree interval per block (`(usize::MAX, _)` = unreachable).
+    intervals: Vec<(usize, usize)>,
+    /// Duplicate names: the String-keyed form, exactly as before.
+    legacy: Option<Box<(HashMap<String, String>, HashMap<String, (usize, usize)>)>>,
     pass_throughs: HashMap<String, Vec<String>>,
 }
 
+const NONE: u32 = u32::MAX;
+
+fn name_hash(name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = crate::fxhash::FxHasher::default();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Dominators {
+    fn from_dense(order: &[&str], duplicates: bool, dense: &[Vec<usize>]) -> Dominators {
+        let predecessors = crate::dominators::build_predecessors(dense);
+        let (_, intervals, parents) = crate::dominators::dominance(dense, &predecessors);
+        let legacy = |order: &[&str]| {
+            let named_idom = parents
+                .iter()
+                .enumerate()
+                .filter_map(|(block, parent)| Some((order[block].to_string(), order[(*parent)?].to_string())))
+                .collect();
+            let named_intervals = intervals
+                .iter()
+                .enumerate()
+                .filter_map(|(block, interval)| Some((order[block].to_string(), (*interval)?)))
+                .collect();
+            Dominators {
+                legacy: Some(Box::new((named_idom, named_intervals))),
+                ..Dominators::default()
+            }
+        };
+        if duplicates || order.len() >= NONE as usize {
+            return legacy(order);
+        }
+        let mut names = String::with_capacity(order.iter().map(|name| name.len()).sum());
+        let mut spans = Vec::with_capacity(order.len());
+        let mut index: HashMap<u64, u32> = HashMap::default();
+        let mut collided: HashMap<String, u32> = HashMap::default();
+        index.reserve(order.len());
+        for (position, name) in order.iter().enumerate() {
+            let start = names.len() as u32;
+            names.push_str(name);
+            spans.push((start, names.len() as u32));
+            match index.entry(name_hash(name)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(position as u32);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    collided.insert(name.to_string(), position as u32);
+                }
+            }
+        }
+        Dominators {
+            names,
+            spans,
+            index,
+            collided,
+            parent: parents.iter().map(|parent| parent.map_or(NONE, |p| p as u32)).collect(),
+            intervals: intervals.iter().map(|interval| interval.unwrap_or((usize::MAX, 0))).collect(),
+            legacy: None,
+            pass_throughs: HashMap::default(),
+        }
+    }
+
+    /// Dominators of `order` (block names, entry first, no duplicates: the index form, so
+    /// [`Dominators::dominates_index`] is valid) over dense successor lists.
+    pub(in crate::native) fn from_dense_order(order: &[&str], dense: &[Vec<usize>]) -> Dominators {
+        Dominators::from_dense(order, false, dense)
+    }
+
+    fn name(&self, block: usize) -> &str {
+        let (start, end) = self.spans[block];
+        &self.names[start as usize..end as usize]
+    }
+
+    fn lookup(&self, name: &str) -> Option<usize> {
+        let block = *self.index.get(&name_hash(name))? as usize;
+        if self.name(block) == name {
+            return Some(block);
+        }
+        if self.collided.is_empty() {
+            return None;
+        }
+        self.collided.get(name).map(|block| *block as usize)
+    }
+
+    /// `dominator` dominates `node`, both block indices of this tree (no pass-through rewrite).
+    pub(in crate::native) fn dominates_index(&self, dominator: usize, node: usize) -> bool {
+        if dominator == node {
+            return true;
+        }
+        debug_assert!(self.legacy.is_none(), "dominates_index on the String-keyed form");
+        let (dom_in, dom_out) = self.intervals[dominator];
+        let (node_in, node_out) = self.intervals[node];
+        dom_in != usize::MAX && node_in != usize::MAX && dom_in <= node_in && node_out <= dom_out
+    }
+
     pub(in crate::native) fn dominates(&self, dominator: &str, node: &str) -> bool {
         if dominator == node {
             return true;
@@ -161,12 +287,18 @@ impl Dominators {
         if dominator == node {
             return true;
         }
-        let (Some(&(dom_in, dom_out)), Some(&(node_in, node_out))) =
-            (self.intervals.get(dominator), self.intervals.get(node))
-        else {
-            return false;
-        };
-        dom_in <= node_in && node_out <= dom_out
+        if let Some(legacy) = &self.legacy {
+            let (Some(&(dom_in, dom_out)), Some(&(node_in, node_out))) =
+                (legacy.1.get(dominator), legacy.1.get(node))
+            else {
+                return false;
+            };
+            return dom_in <= node_in && node_out <= dom_out;
+        }
+        match (self.lookup(dominator), self.lookup(node)) {
+            (Some(dominator), Some(node)) => self.dominates_index(dominator, node),
+            _ => false,
+        }
     }
 
     pub(in crate::native) fn record_pass_through(&mut self, name: &str, predecessors: &[String]) {
@@ -183,10 +315,14 @@ impl Dominators {
     }
 
     pub(in crate::native) fn idom(&self, node: &str) -> Option<&str> {
-        self.idom
-            .get(node)
-            .map(String::as_str)
-            .filter(|d| *d != node)
+        if let Some(legacy) = &self.legacy {
+            return legacy.0.get(node).map(String::as_str).filter(|d| *d != node);
+        }
+        let parent = self.parent[self.lookup(node)?];
+        if parent == NONE {
+            return None;
+        }
+        Some(self.name(parent as usize)).filter(|d| *d != node)
     }
 }
 

@@ -1849,6 +1849,7 @@ fn unique_selection_merges_with_loop_exit_and_forced_inner(
     };
 
     let mut break_continue_blocks: HashSet<String> = HashSet::default();
+    let block_index = block_index_by_name(blocks);
     for b in blocks {
         if loop_headers.contains(b.name.as_str()) {
             continue;
@@ -1983,8 +1984,9 @@ fn unique_selection_merges_with_loop_exit_and_forced_inner(
                     Some(&natural),
                 )
             } else {
-                ordinary_selection_enclosing_boundary_target(
+                ordinary_selection_enclosing_boundary_target_indexed(
                     blocks,
+                    &block_index,
                     &forest,
                     loop_merges,
                     &source_selection_merges,

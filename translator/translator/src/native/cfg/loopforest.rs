@@ -105,6 +105,150 @@ pub(in crate::native) enum Restructure {
 }
 
 pub(in crate::native) fn analyze(blocks: &[BodyBlock]) -> LoopForest {
+    if blocks.is_empty() {
+        return LoopForest::default();
+    }
+    // Index form of analyze_named: the same CFG (successors filtered to known names, switch targets sorted and
+    // deduplicated), the same dominators and the same loops, built on block indices instead of String maps.
+    // Everything order-sensitive (the latches map's insertion sequence, the sorted name lists) is kept as is.
+    let count = blocks.len();
+    let mut index: HashMap<&str, usize> = HashMap::default();
+    index.reserve(count);
+    for (position, block) in blocks.iter().enumerate() {
+        index.insert(block.name.as_str(), position);
+    }
+    if index.len() != count {
+        return analyze_named(blocks);
+    }
+    let successors: Vec<Vec<usize>> = blocks
+        .iter()
+        .map(|block| {
+            block_successor_strs(block)
+                .into_iter()
+                .filter_map(|target| index.get(target).copied())
+                .collect()
+        })
+        .collect();
+    let names: Vec<&str> = blocks.iter().map(|block| block.name.as_str()).collect();
+    let doms = Dominators::from_dense_order(&names, &successors);
+    let predecessors = crate::dominators::build_predecessors(&successors);
+
+    let mut latches_by_header: HashMap<String, Vec<String>> = HashMap::default();
+    for (position, block) in blocks.iter().enumerate() {
+        for &target in &successors[position] {
+            if doms.dominates_index(target, position) {
+                latches_by_header
+                    .entry(blocks[target].name.clone())
+                    .or_default()
+                    .push(block.name.clone());
+            }
+        }
+    }
+
+    let words = count.div_ceil(64);
+    let mut bodies: Vec<Vec<u64>> = Vec::new();
+    let mut loops: Vec<NaturalLoop> = latches_by_header
+        .into_iter()
+        .map(|(header, mut latches)| {
+            latches.sort();
+            latches.dedup();
+            let header_index = index[header.as_str()];
+            let mut body_bits = vec![0u64; words];
+            let insert = |bits: &mut Vec<u64>, block: usize| {
+                let (word, bit) = (block / 64, 1u64 << (block % 64));
+                let fresh = bits[word] & bit == 0;
+                bits[word] |= bit;
+                fresh
+            };
+            insert(&mut body_bits, header_index);
+            let mut stack: Vec<usize> = latches.iter().map(|latch| index[latch.as_str()]).collect();
+            for &latch in &stack {
+                insert(&mut body_bits, latch);
+            }
+            while let Some(block) = stack.pop() {
+                if block == header_index {
+                    continue;
+                }
+                for &predecessor in &predecessors[block] {
+                    if insert(&mut body_bits, predecessor) {
+                        stack.push(predecessor);
+                    }
+                }
+            }
+            let in_body = |bits: &Vec<u64>, block: usize| bits[block / 64] & (1u64 << (block % 64)) != 0;
+            let members: Vec<usize> = (0..count).filter(|&block| in_body(&body_bits, block)).collect();
+            let mut body: Vec<String> = members.iter().map(|&block| blocks[block].name.clone()).collect();
+            body.sort();
+            let mut exits = Vec::new();
+            for &block in &members {
+                for &target in &successors[block] {
+                    if !in_body(&body_bits, target) {
+                        exits.push(blocks[target].name.clone());
+                    }
+                }
+            }
+            exits.sort();
+            exits.dedup();
+            bodies.push(body_bits);
+            NaturalLoop {
+                header,
+                body,
+                latches,
+                exits,
+                parent: None,
+            }
+        })
+        .collect();
+
+    let sizes: Vec<u32> = bodies.iter().map(|bits| bits.iter().map(|word| word.count_ones()).sum()).collect();
+    let header_indices: Vec<usize> = loops.iter().map(|l| index[l.header.as_str()]).collect();
+    let parents: Vec<Option<String>> = (0..loops.len())
+        .map(|i| {
+            let mut best: Option<usize> = None;
+            for j in 0..loops.len() {
+                if i == j || header_indices[i] == header_indices[j] {
+                    continue;
+                }
+                let (word, bit) = (header_indices[i] / 64, 1u64 << (header_indices[i] % 64));
+                if bodies[j][word] & bit != 0
+                    && bodies[i].iter().zip(&bodies[j]).all(|(a, b)| a & !b == 0)
+                    && sizes[i] < sizes[j]
+                {
+                    match best {
+                        Some(b) if sizes[b] <= sizes[j] => {}
+                        _ => best = Some(j),
+                    }
+                }
+            }
+            best.map(|j| loops[j].header.clone())
+        })
+        .collect();
+    for (i, parent) in parents.into_iter().enumerate() {
+        loops[i].parent = parent;
+    }
+
+    loops.sort_by(|a, b| a.header.cmp(&b.header));
+    LoopForest { loops, doms }
+}
+
+/// The successor labels of `block` exactly as `block_successors` lists them, borrowed.
+fn block_successor_strs(block: &BodyBlock) -> Vec<&str> {
+    match &block.typed {
+        Some(carrier) => {
+            let mut successors = carrier.terminator.successors();
+            if matches!(carrier.terminator, crate::native::tir::TirTerminator::Switch { .. }) {
+                successors.sort();
+                successors.dedup();
+            }
+            successors
+        }
+        None => Vec::new(),
+    }
+}
+
+/// The String-keyed form of [`analyze`], kept for blocks with duplicate names (never produced by lowering) and
+/// as the reference the index form is tested against.
+fn analyze_named(blocks: &[BodyBlock]) -> LoopForest {
     let cfg = match Cfg::from_blocks(blocks) {
         Some(cfg) => cfg,
         None => return LoopForest::default(),
@@ -338,6 +482,82 @@ pub(in crate::native) fn post_idom(blocks: &[BodyBlock]) -> HashMap<String, Stri
 }
 
 fn post_idom_cut(blocks: &[BodyBlock], cut: &HashSet<(String, String)>) -> HashMap<String, String> {
+    // Index form of post_idom_cut_named: the same reverse CFG (cut edges removed, a virtual exit before the
+    // reachable blocks in name order) and the same immediate post-dominators (unique, so traversal order does not
+    // matter), returned as the same map built in the same insertion sequence.
+    if blocks.is_empty() {
+        return HashMap::default();
+    }
+    let count = blocks.len();
+    let mut index: HashMap<&str, usize> = HashMap::default();
+    index.reserve(count);
+    for (position, block) in blocks.iter().enumerate() {
+        index.insert(block.name.as_str(), position);
+    }
+    if index.len() != count || index.contains_key(VIRTUAL_EXIT) {
+        return post_idom_cut_named(blocks, cut);
+    }
+    let cut_edges: HashSet<(&str, &str)> = cut.iter().map(|(from, to)| (from.as_str(), to.as_str())).collect();
+    let successors: Vec<Vec<usize>> = blocks
+        .iter()
+        .map(|block| {
+            block_successor_strs(block)
+                .into_iter()
+                .filter(|target| cut_edges.is_empty() || !cut_edges.contains(&(block.name.as_str(), *target)))
+                .filter_map(|target| index.get(target).copied())
+                .collect()
+        })
+        .collect();
+    let mut reachable = vec![false; count];
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(block) = stack.pop() {
+        for &target in &successors[block] {
+            if !reachable[target] {
+                reachable[target] = true;
+                stack.push(target);
+            }
+        }
+    }
+    let exits: Vec<usize> = (0..count).filter(|&b| reachable[b] && successors[b].is_empty()).collect();
+    if exits.is_empty() {
+        return HashMap::default();
+    }
+    // order: the virtual exit, then the reachable blocks sorted by name (as the BTreeSet did).
+    let mut sorted: Vec<usize> = (0..count).filter(|&b| reachable[b]).collect();
+    sorted.sort_by(|a, b| blocks[*a].name.cmp(&blocks[*b].name));
+    let mut position = vec![usize::MAX; count];
+    for (rank, &block) in sorted.iter().enumerate() {
+        position[block] = rank + 1;
+    }
+    let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); sorted.len() + 1];
+    reverse[0] = exits.iter().map(|&b| position[b]).collect();
+    for &block in &sorted {
+        for &target in &successors[block] {
+            if reachable[target] {
+                reverse[position[target]].push(position[block]);
+            }
+        }
+    }
+    for &exit in &exits {
+        reverse[position[exit]].push(0);
+    }
+    let predecessors = crate::dominators::build_predecessors(&reverse);
+    let (_, _, parents) = crate::dominators::dominance(&reverse, &predecessors);
+    let name = |pos: usize| if pos == 0 { VIRTUAL_EXIT } else { blocks[sorted[pos - 1]].name.as_str() };
+    let ridom: HashMap<String, String> = parents
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, parent)| Some((name(pos).to_string(), name((*parent)?).to_string())))
+        .collect();
+    ridom
+        .into_iter()
+        .filter(|(n, d)| n != VIRTUAL_EXIT && d != VIRTUAL_EXIT && n != d)
+        .collect()
+}
+
+/// The String-keyed form of [`post_idom_cut`] (duplicate block names, or a block named like the virtual exit).
+fn post_idom_cut_named(blocks: &[BodyBlock], cut: &HashSet<(String, String)>) -> HashMap<String, String> {
     let cfg = match Cfg::from_blocks(blocks) {
         Some(cfg) => cfg,
         None => return HashMap::default(),
@@ -868,5 +1088,51 @@ mod tests {
         assert!(!pidom.contains_key("%H"), "{pidom:?}");
         let forest = analyze(&blocks);
         assert!(selection_merges(&blocks, &forest).is_empty());
+    }
+
+    /// The index forms of `analyze` and `post_idom_cut` give exactly what the String-keyed forms give: nested and
+    /// sibling loops, a switch with repeated targets, an unreachable block, an unreachable loop and more than 64
+    /// blocks (bit-set bodies span words).
+    #[test]
+    fn index_forms_match_named_forms() {
+        let mut blocks = vec![blk("0", "br label %o")];
+        blocks.push(blk("o", "br i1 %c, label %i0, label %end"));
+        for i in 0..70 {
+            let next = if i + 1 < 70 { format!("%i{}", i + 1) } else { "%olatch".to_string() };
+            let term = match i % 7 {
+                0 => format!("br i1 %c, label %i{i}, label {next}"),
+                3 => format!("switch i32 %v, label {next} [ i32 0, label %s{i} i32 1, label %s{i} i32 2, label %o ]"),
+                5 => format!("br i1 %c, label {next}, label %end"),
+                _ => format!("br label {next}"),
+            };
+            blocks.push(blk(&format!("i{i}"), &term));
+            if i % 7 == 3 {
+                blocks.push(blk(&format!("s{i}"), &format!("br label {next}")));
+            }
+        }
+        blocks.push(blk("olatch", "br i1 %c, label %o, label %end"));
+        blocks.push(blk("dead", "br label %deadloop"));
+        blocks.push(blk("deadloop", "br i1 %c, label %deadloop, label %end"));
+        blocks.push(blk("end", "ret void"));
+
+        let fast = analyze(&blocks);
+        let named = analyze_named(&blocks);
+        assert!(!fast.loops.is_empty());
+        assert_eq!(fast.loops, named.loops);
+        for a in &blocks {
+            assert_eq!(fast.idom(&a.name), named.idom(&a.name), "idom of {}", a.name);
+            for b in &blocks {
+                assert_eq!(fast.dominates(&a.name, &b.name), named.dominates(&a.name, &b.name), "{} dom {}", a.name, b.name);
+            }
+        }
+        assert_eq!(fast.idom("%missing"), None);
+        assert!(!fast.dominates("%o", "%missing"));
+
+        let none = HashSet::default();
+        assert_eq!(post_idom_cut(&blocks, &none), post_idom_cut_named(&blocks, &none));
+        let cut: HashSet<(String, String)> = [("%olatch".to_string(), "%o".to_string()), ("%i14".to_string(), "%i14".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(post_idom_cut(&blocks, &cut), post_idom_cut_named(&blocks, &cut));
     }
 }

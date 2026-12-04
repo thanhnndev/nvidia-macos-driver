@@ -314,6 +314,16 @@ impl TirTerminator {
         }
     }
 
+    /// Whether `name` is a successor, without building the successor list.
+    pub(super) fn has_successor(&self, name: &str) -> bool {
+        match self {
+            TirTerminator::Br(t) => t == name,
+            TirTerminator::BrCond { t, f, .. } => t == name || f == name,
+            TirTerminator::Switch { default, cases, .. } => default == name || cases.iter().any(|(_, l)| l == name),
+            TirTerminator::Ret(_) | TirTerminator::Unreachable => false,
+        }
+    }
+
     pub(super) fn redirect_successor(&mut self, from: &str, to: &str) {
         match self {
             TirTerminator::Br(t) => {

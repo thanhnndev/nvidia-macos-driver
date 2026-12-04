@@ -2103,6 +2103,11 @@ pub(in crate::native) fn block_successors(block: &BodyBlock) -> Vec<String> {
     }
 }
 
+/// `block_successors(block).iter().any(|t| t == name)` without allocating the list.
+pub(in crate::native) fn block_has_successor(block: &BodyBlock, name: &str) -> bool {
+    block.typed.as_ref().is_some_and(|carrier| carrier.terminator.has_successor(name))
+}
+
 fn switch_targets(block: &BodyBlock) -> Option<Vec<String>> {
     match &block.typed.as_ref()?.terminator {
         crate::native::tir::TirTerminator::Switch { default, cases, .. } => {
