@@ -1047,6 +1047,10 @@ fn literal_for(ty: &str, value: &StaticValue) -> Option<String> {
 }
 
 fn replace_local(text: &str, name: &str, literal: &str) -> String {
+    if name.is_empty() {
+        // `find("")` matches at 0 without advancing: nothing to replace, and the loop below would never end
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(name) {
@@ -1672,5 +1676,16 @@ entry:
         assert_eq!(values.get("@high"), Some(&0x1234_5678));
         assert_eq!(values.get("@low"), Some(&0x9abc_def0));
         assert_eq!(values.get("@residue"), Some(&0));
+    }
+}
+
+#[cfg(test)]
+mod replace_local_tests {
+    use super::replace_local;
+
+    #[test]
+    fn replace_local_ignores_an_empty_name_and_keeps_symbol_boundaries() {
+        assert_eq!(replace_local("%a = add %a1, %a", "", "7"), "%a = add %a1, %a");
+        assert_eq!(replace_local("%a = add %a1, %a", "%a", "7"), "7 = add %a1, 7");
     }
 }
