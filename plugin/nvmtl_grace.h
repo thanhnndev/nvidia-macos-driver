@@ -38,7 +38,7 @@ static uint64_t nvmtl_grace_issued;                       // last number handed 
 static uint64_t *nvmtl_grace_pend; static unsigned nvmtl_grace_npend, nvmtl_grace_cpend;   // in flight, ascending
 static uint64_t *nvmtl_grace_mark; static NSMutableArray *nvmtl_grace_tail; static size_t *nvmtl_grace_bytes;
 static uint64_t *nvmtl_grace_t0;                           // death time (ms, CLOCK_UPTIME_RAW) of each deferred teardown
-static uint64_t nvmtl_grace_last_report_ms, nvmtl_grace_last_warn_ms, nvmtl_grace_max_age_ms;
+static uint64_t nvmtl_grace_last_report_ms, nvmtl_grace_last_warn_ms, nvmtl_grace_max_age_ms, nvmtl_grace_warns;
 static unsigned nvmtl_grace_nq, nvmtl_grace_cq;            // deferred teardowns, FIFO, marks ascending
 static uint64_t nvmtl_grace_qbytes, nvmtl_grace_peak_n, nvmtl_grace_peak_bytes;
 static uint64_t nvmtl_grace_deferred_total, nvmtl_grace_ran_total, nvmtl_grace_now_total;
@@ -82,27 +82,30 @@ static void nvmtl_grace_watch(void) {
     if (age > nvmtl_grace_max_age_ms) nvmtl_grace_max_age_ms = age;
     const BOOL over = nvmtl_grace_qbytes >= ((uint64_t)warnMB << 20) || age >= (uint64_t)warnMs;
     if (over && (!nvmtl_grace_last_warn_ms || now - nvmtl_grace_last_warn_ms >= 30000)) {
-        nvmtl_grace_last_warn_ms = now;
-        nvlog("grace: backlog - %u teardowns (%llu MB) wait, the oldest for %llu ms, behind %u command buffers in flight (oldest #%llu); "
+        nvmtl_grace_last_warn_ms = now; nvmtl_grace_warns++;
+        // nvlog_report: nvlog stops after 8 lines per format; this one is already limited to one per 30 s
+        nvlog_report("grace: backlog (warning %llu) - %u teardowns (%llu MB) wait, the oldest for %llu ms, behind %u command buffers in flight (oldest #%llu); "
               "over NVMTL_GRACE_WARN_MB %ld or NVMTL_GRACE_WARN_MS %ld: a command buffer is not completing",
-              nvmtl_grace_nq, (unsigned long long)(nvmtl_grace_qbytes >> 20), (unsigned long long)age, nvmtl_grace_npend,
+              (unsigned long long)nvmtl_grace_warns, nvmtl_grace_nq, (unsigned long long)(nvmtl_grace_qbytes >> 20), (unsigned long long)age, nvmtl_grace_npend,
               (unsigned long long)(nvmtl_grace_npend ? nvmtl_grace_pend[0] : 0), warnMB, warnMs);
     }
     if (!nvmtl_grace_last_report_ms) { nvmtl_grace_last_report_ms = now; return; }
     if (now - nvmtl_grace_last_report_ms < 30000) return;
     nvlog_report("grace: %llu s: %u teardowns waiting now (%llu KB, oldest %llu ms), %u command buffers in flight; "
-                 "totals: %llu deferred, %llu ran later, %llu ran at once; peak %llu waiting (%llu KB); longest wait seen %llu ms",
+                 "totals: %llu deferred, %llu ran later, %llu ran at once; peak %llu waiting (%llu KB); longest wait seen %llu ms; "
+                 "backlog warnings %llu",
                  (unsigned long long)((now - nvmtl_grace_last_report_ms) / 1000), nvmtl_grace_nq, (unsigned long long)(nvmtl_grace_qbytes >> 10),
                  (unsigned long long)age, nvmtl_grace_npend, (unsigned long long)nvmtl_grace_deferred_total,
                  (unsigned long long)nvmtl_grace_ran_total, (unsigned long long)nvmtl_grace_now_total, (unsigned long long)nvmtl_grace_peak_n,
-                 (unsigned long long)(nvmtl_grace_peak_bytes >> 10), (unsigned long long)nvmtl_grace_max_age_ms);
+                 (unsigned long long)(nvmtl_grace_peak_bytes >> 10), (unsigned long long)nvmtl_grace_max_age_ms,
+                 (unsigned long long)nvmtl_grace_warns);
     nvmtl_grace_last_report_ms = now;
 }
 static void nvmtl_grace_census(const char *why) {
     static unsigned said;
     if (said < 8 || ((nvmtl_grace_deferred_total & 0xFFFF) == 0)) {
         said++;
-        nvlog("grace: %s - %llu teardowns deferred so far (%llu ran later, %llu ran at once: nothing in flight), "
+        nvlog_capped("grace: %s - %llu teardowns deferred so far (%llu ran later, %llu ran at once: nothing in flight), "
               "%u waiting now (%llu KB), peak %llu (%llu KB), %u command buffers in flight",
               why, (unsigned long long)nvmtl_grace_deferred_total, (unsigned long long)nvmtl_grace_ran_total,
               (unsigned long long)nvmtl_grace_now_total, nvmtl_grace_nq, (unsigned long long)(nvmtl_grace_qbytes >> 10),

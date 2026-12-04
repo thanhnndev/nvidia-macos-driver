@@ -850,7 +850,8 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
         h = _subHeap; c = _subCharge; _subCharge = 0; _aliased = YES;
         p = _subPlaced; o = _heapOffset; _subPlaced = NO;
     }
-    if (c) { if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }
+    // The range is reusable once the command buffers committed so far are done with it (nvmtl_grace.h), not at once.
+    if (c) nvmtl_grace_run(^{ if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }, 0);
 }
 - (id<MTLBuffer>)remoteStorageBuffer { return nil; }
 - (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)d { return nil; }
@@ -1199,25 +1200,46 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
-    if (_sampledDepthView) nvmtl_vk_image_view_destroy(_sampledDepthView);
     nvmtl_tex_objs_gone++;
-    if (_tbView || _tbAlias) { nvmtl_vk_texel_view_destroy(_tbAlias, _tbView); _tbView = _tbAlias = NULL; }
-    if (_resid) nvmtl_resid_texture_gone(_resid);
-    if (_ownView) nvmtl_vk_image_view_destroy(_ownView);
-    if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
-    if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
-    if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
-    if (!_parent && _dparkable && !_surf && !_subHeap && !_backBuf && _i.img) nvmtl_vk_image_park(&_i, _pkey);
-    if (!_parent) nvmtl_vk_image_destroy(&_i);
-    if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
-    if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
-    if (!_parent && _hostOn) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = NO; }
-    if (_surfOwned && _surf) CFRelease(_surf);
-    // A placed range goes back to its heap only after the GPU is done with it (nvmtl_grace.h): given back at once, the
-    // next placed resource could be written there while a command buffer still reads this texture.
-    if (_subHeap) { NVMTLHeap *const h = _subHeap; const NSUInteger c = _subCharge, off = _heapOffset; const BOOL placed = _subPlaced;
-                    _subHeap = nil; _subCharge = 0; _subPlaced = NO;
-                    nvmtl_grace_run(^{ if (placed && c) [h nvmtlGiveRange:off length:c]; [h nvmtlReleaseSubAllocation:c]; }, 0); }
+    // Everything a command buffer may still use goes through grace (nvmtl_grace.h): the views and the bindless slot, the
+    // image (destroyed or parked: a park hands it to the next texture with the same key at once), the storage twin, the
+    // VRAM/host buffers, the IOSurface reference and the heap range. Now when nothing is in flight, else once every
+    // command buffer committed before this death has completed. The block owns copies of the handles and keeps the
+    // heap and the backing buffer alive.
+    typedef struct { uint32_t k[12]; } nvmtl_tkey;
+    nvmtl_tkey key; memcpy(key.k, _pkey, sizeof key.k);
+    const BOOL root = !_parent;
+    void *const sdv = _sampledDepthView, *const own = _ownView, *const swz = _swzView, *const tbv = _tbView, *const tba = _tbAlias;
+    _sampledDepthView = _ownView = _swzView = _tbView = _tbAlias = NULL;
+    const uint64_t resid = _resid; _resid = 0;
+    const nvk_image img = _i, twin = _stTwin; if (root) memset(&_i, 0, sizeof _i); memset(&_stTwin, 0, sizeof _stTwin);
+    const nvk_buffer vram = _vramBuf, host = _hostBuf; const BOOL vramOn = root && _vramOn, hostOn = root && _hostOn;
+    if (vramOn) { memset(&_vramBuf, 0, sizeof _vramBuf); _vramOn = NO; }
+    if (hostOn) { memset(&_hostBuf, 0, sizeof _hostBuf); _hostOn = NO; }
+    const IOSurfaceRef surf = _surfOwned ? _surf : NULL; if (surf) { _surf = NULL; _surfOwned = NO; }
+    const BOOL hasSurf = _surf != NULL || surf != NULL;
+    NVMTLHeap *const h = _subHeap; NVMTLBuffer *const bb = _backBuf;
+    const NSUInteger c = _subCharge, off = _heapOffset, pkLen = _pkLen; const BOOL placed = _subPlaced;
+    const BOOL hpark = root && _parkable && h && img.img, bpark = root && _bparkable && bb && img.img,
+               dpark = root && _dparkable && !hasSurf && !h && !bb && img.img;
+    _subHeap = nil; _subCharge = 0; _subPlaced = NO;
+    nvmtl_grace_run(^{
+        nvk_image i = img, t = twin; nvk_buffer v = vram, ho = host; nvmtl_tkey kk = key;
+        if (sdv) nvmtl_vk_image_view_destroy(sdv);
+        if (tbv || tba) nvmtl_vk_texel_view_destroy(tba, tbv);
+        if (resid) nvmtl_resid_texture_gone(resid);
+        if (own) nvmtl_vk_image_view_destroy(own);
+        if (swz) nvmtl_vk_image_view_destroy(swz);
+        if (hpark) nvmtl_heap_park(h, &i, kk.k, off, pkLen);
+        if (bpark) nvmtl_bpark_put(bb, &i, kk.k);
+        if (dpark) nvmtl_vk_image_park(&i, kk.k);
+        if (root) nvmtl_vk_image_destroy(&i);
+        if (t.img) nvmtl_vk_image_destroy(&t);
+        if (vramOn) nvmtl_vk_buffer_destroy(&v);
+        if (hostOn) nvmtl_vk_buffer_destroy(&ho);
+        if (surf) CFRelease(surf);
+        if (h) { if (placed && c) [h nvmtlGiveRange:off length:c]; [h nvmtlReleaseSubAllocation:c]; }
+    }, root ? img.alloc : 0);
 }
 - (BOOL)nvmtlSurfaceCopyable {
     size_t rowBytes = (size_t)_i.w * _i.bpp;
@@ -1394,7 +1416,8 @@ void nvmtl_frame_stats_surfin(uint64_t ns, size_t bytes) {
         h = _subHeap; c = _subCharge; _subCharge = 0; _aliased = YES;
         p = _subPlaced; o = _heapOffset; _subPlaced = NO;
     }
-    if (c) { if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }
+    // The range is reusable once the command buffers committed so far are done with it (nvmtl_grace.h), not at once.
+    if (c) nvmtl_grace_run(^{ if (p) [h nvmtlGiveRange:o length:c]; [h nvmtlReleaseSubAllocation:c]; }, 0);
 }
 - (MTLTextureUsage)usage { if (_usage) return (MTLTextureUsage)_usage; if (_parent) return [_parent usage]; return MTLTextureUsageShaderRead; }
 - (id<MTLBuffer>)buffer { return _backBuf ? _backBuf : _parent ? [_parent buffer] : nil; }

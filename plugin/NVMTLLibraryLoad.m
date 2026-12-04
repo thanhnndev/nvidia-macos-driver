@@ -182,7 +182,7 @@ typedef struct nvmtl_xguard {
     pthread_override_t ov;                             // the caller's QoS lent to the worker while the caller waits
 } nvmtl_xguard;
 static pthread_key_t gXguardKey;
-static _Atomic unsigned long long gXguardCalls, gXguardTimeouts, gXguardDirect, gXguardFailFast, gXguardLate;
+static _Atomic unsigned long long gXguardCalls, gXguardTimeouts, gXguardDirect, gXguardFailFast, gXguardLate, gXguardNoOverride;
 static _Atomic long gXguardStuck;                      // workers still running after their caller gave up
 static os_unfair_lock gXguardKeysLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableSet<NSNumber *> *gXguardKeys;          // keys of those workers
@@ -329,11 +329,24 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
         return rc;
     }
     atomic_fetch_add(&gXguardCalls, 1);
+    BOOL uncapped = NO;
     if (g->go) {   // the worker waits on `go`, so it is alive here
         g->ov = pthread_override_qos_class_start_np(th, g->callerQos, 0);
+        static int simFail = -1;   // tests only (xlatecap_test): act as if the override was refused; never in nvrm610.conf
+        if (simFail < 0) { const char *e = getenv("NVMTL_XLATE_TEST_NO_OVERRIDE"); simFail = e && e[0] == '1'; }
+        if (simFail && g->ov) { pthread_override_qos_class_end_np(g->ov); g->ov = NULL; errno = 0; }
+        if (!g->ov) {
+            // No override: the worker would run at QOS_CLASS_BACKGROUND while the caller waits, and a slow background
+            // translate must not become a false timeout. This call waits for it without the cap.
+            uncapped = YES;
+            const unsigned long long k = atomic_fetch_add(&gXguardNoOverride, 1) + 1;
+            if (k <= 16 || (k & (k - 1)) == 0)
+                nvlog_capped("translate: QoS override 0x%x for the worker FAILED (errno %d) - %s %s runs uncapped at background QoS "
+                             "(%llu such calls)", g->callerQos, errno, what, who.UTF8String ?: "?", k);
+        }
         dispatch_semaphore_signal(g->go);
     }
-    if (dispatch_semaphore_wait(g->done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC)) == 0) {
+    if (dispatch_semaphore_wait(g->done, uncapped ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC)) == 0) {
         if (g->ov) { pthread_override_qos_class_end_np(g->ov); g->ov = NULL; }
         const int rc = g->rc;
         *out = g->out; *len = g->len; g->out = NULL;
@@ -345,7 +358,7 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
     os_unfair_lock_lock(&gXguardKeysLock);
     BOOL stuckNow = dispatch_semaphore_wait(g->done, DISPATCH_TIME_NOW) != 0;   // it may have finished just now
     long stuck;
-    int bgRc = 0, bgPri = -1;
+    int bgRc = 0, bgPri = -1; const BOOL hadOverride = g->ov != NULL;
     if (stuckNow) {
         atomic_store(&g->abandoned, 1); [gXguardKeys addObject:@(key)]; stuck = atomic_fetch_add(&gXguardStuck, 1) + 1;
         // Its result is dropped: take back the caller's priority. The worker cannot exit while this lock is held (it
@@ -362,7 +375,7 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
           "running (timeout %llu in this process, stuck workers now %ld; the same input fails at once until it returns)",
           what, who.UTF8String ?: "?", ms, n, stuck);
     if (stuckNow) nvlog("translate: the timed-out worker dropped to %s (rc %d, priority now %d)",
-                        g->callerQos != QOS_CLASS_UNSPECIFIED ? "QOS_CLASS_BACKGROUND (override ended)" : "priority 4 (pthread_setschedparam)", bgRc, bgPri);
+                        hadOverride ? "QOS_CLASS_BACKGROUND (override ended)" : "priority 4 (pthread_setschedparam)", bgRc, bgPri);
     nvmtl_xguard_release(g);                           // the worker frees the context and any late output
     const char *ab = getenv("NVMTL_XLATE_TIMEOUT_ABORT");
     if (ab && ab[0] == '1' && strcmp(getprogname(), "WindowServer")) {
