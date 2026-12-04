@@ -1086,7 +1086,9 @@ static struct { uint64_t hits, misses, fresh, otherKey, gone[8], shadowDrops, sh
                 uint64_t kaDrops, kaBack, kaSaved, kaRaise, kaDecay, kaPress, kaBeyondBytes;
                 // WS-CPU 9.10 park-aware keep (per 30 s report): parked entries / bytes at the last sweep, hits on parked
                 // entries, of them hits only the parked rule kept, and drops by the parked caps
-                uint64_t pkN, pkBytes, pkHits, pkSaved, pkCapDrops; } nvmtl_sk;
+                uint64_t pkN, pkBytes, pkHits, pkSaved, pkCapDrops;
+                // idle-cap drops by cause: over the bytes (large first), over the count only (small tiles first; of them large)
+                uint64_t capByteDrops, capCountDrops, capCountLarge; } nvmtl_sk;
 // WS-CPU 9.9 (2026-11-27 spindump, owner load): expired entries that came back cost ~0.65 ms per present in WindowServer
 // (re-import 0.30 on the main thread: pin + GPU map in the kernel; BO free 0.35 on the release queue), ~24 % of all driver
 // CPU there. Most came back 10-60 s after the NVMTL_KEEP_MS (30 s) drop. The idle timeout now adapts like the plane-shadow
@@ -1172,12 +1174,13 @@ static void nvmtl_sk_report(NSDictionary *keep, uint64_t now) {
     nvlog_report("surface keep: %llu s by surface: idle %llu surfaces %llu MB (the per-entry sum above: %llu MB); idle age 0-5 s %llu MB, "
           "5-15 s %llu MB, 15-30 s %llu MB, 30-120 s %llu MB, > 120 s %llu MB; expired came back < 250 ms %llu, < 1 s %llu, < 3 s %llu, "
           "< 10 s %llu, < 30 s %llu, < 60 s %llu, later %llu; memory pressure events: warn %llu, critical %llu, normal %llu; "
-          "dropped by pressure %llu (%llu MB), came back < 10 s %llu, later %llu; idle cap now %llu MB",
+          "dropped by pressure %llu (%llu MB), came back < 10 s %llu, later %llu; idle cap now %llu MB; idle-cap drops over the bytes %llu, over the count only %llu (of them large %llu)",
           (unsigned long long)((now - nvmtl_sk.lastLogMs) / 1000), nvmtl_sk.idleSurfaces, nvmtl_sk.idleSurfBytes >> 20, nvmtl_sk.idleBytes >> 20,
           nvmtl_sk.idleAgeBytes[0] >> 20, nvmtl_sk.idleAgeBytes[1] >> 20, nvmtl_sk.idleAgeBytes[2] >> 20, nvmtl_sk.idleAgeBytes[3] >> 20,
           nvmtl_sk.idleAgeBytes[4] >> 20, nvmtl_sk.expBack7[0], nvmtl_sk.expBack7[1], nvmtl_sk.expBack7[2], nvmtl_sk.expBack7[3],
           nvmtl_sk.expBack7[4], nvmtl_sk.expBack7[5], nvmtl_sk.expBack7[6], nvmtl_sk.pressWarn, nvmtl_sk.pressCrit, nvmtl_sk.pressNormal,
-          nvmtl_sk.pressDrops, nvmtl_sk.pressBytes >> 20, nvmtl_sk.pressBack[0], nvmtl_sk.pressBack[1], (unsigned long long)(nvmtl_sk_cap_now(now) >> 20));
+          nvmtl_sk.pressDrops, nvmtl_sk.pressBytes >> 20, nvmtl_sk.pressBack[0], nvmtl_sk.pressBack[1], (unsigned long long)(nvmtl_sk_cap_now(now) >> 20),
+          nvmtl_sk.capByteDrops, nvmtl_sk.capCountDrops, nvmtl_sk.capCountLarge);
     nvlog_report("surface keep: adaptive timeout: keep_ms %ld (base %ld, ceiling %ld, %s); last %llu s: expired drops %llu, expired returns "
           "within the ceiling %llu, hits on entries only the raise kept %llu, raises %llu, decays %llu, pressure resets %llu; idle kept %llu MB "
           "at the last sweep, of it large entries idle past the base (kept only by the raise) %llu MB",
@@ -1538,10 +1541,32 @@ static void nvmtl_surface_keep_locked(id dev, NVMTLSurfKey *key, NVMTLTexture *t
             const double ca = (double)(now - keep[a]->_last + 1) * (double)(ba + 65536),
                          cb = (double)(now - keep[b]->_last + 1) * (double)(bb + 65536);
             return ca > cb ? NSOrderedAscending : ca < cb ? NSOrderedDescending : NSOrderedSame; }];
-        NSUInteger i = 0, n = idle.count;   // costliest first, until both the count and the bytes fit (never below keepIdle)
-        while (n - i > (NSUInteger)keepIdle && ((long)(n - i) > keepIdleMax || idleBytes > capB)) {
+        NSUInteger i = 0, n = idle.count;   // costliest first, until the bytes fit (never below keepIdle)
+        while (n - i > (NSUInteger)keepIdle && idleBytes > capB) {
             idleBytes -= MIN(idleBytes, (uint64_t)nvmtl_sk_bytes(keep[idle[i]]->_tex));
-            nvmtl_sk_drop(keep, idle[i], NVMTL_GONE_CAP); i++;
+            nvmtl_sk_drop(keep, idle[i], NVMTL_GONE_CAP); nvmtl_sk.capByteDrops++; i++;
+        }
+        // Count cap (NVMTL_KEEP_IDLE_MAX) with the bytes under the cap: every drop frees one slot, whatever its size, so
+        // drop small tiles first, least recently used first, and large surfaces (newest idle first, as above) only when
+        // no small tile is left. The byte order above dropped large surfaces first for the count too: on the 2026-12-04
+        // 16:36 boot a burst of ~1700 new small surfaces filled the 2048 slots (idle 120-500 MB, byte cap 1024 MB), and
+        // each sweep dropped Chromium's 2048x1472 / 640x1728 compositor surfaces instead (~2000 idle-cap drops per 30 s,
+        // ~80 % back < 250 ms): ~56k NMXGPU page records/s made and freed, WindowServer 40-61 % CPU.
+        if (n - i > (NSUInteger)keepIdle && (long)(n - i) > keepIdleMax) {
+            const NSRange r = NSMakeRange(i, n - i);
+            NSArray<NVMTLSurfKey *> *rest = [[idle subarrayWithRange:r] sortedArrayUsingComparator:^NSComparisonResult(NVMTLSurfKey *a, NVMTLSurfKey *b) {
+                const int la = (long)nvmtl_sk_bytes(keep[a]->_tex) > smallBytes, lb = (long)nvmtl_sk_bytes(keep[b]->_tex) > smallBytes;
+                if (la != lb) return la ? NSOrderedDescending : NSOrderedAscending;   // small tiles first
+                const uint64_t xa = keep[a]->_last, xb = keep[b]->_last;
+                if (la) return xa > xb ? NSOrderedAscending : xa < xb ? NSOrderedDescending : NSOrderedSame;   // large: newest idle first
+                return xa < xb ? NSOrderedAscending : xa > xb ? NSOrderedDescending : NSOrderedSame; }];      // small: oldest first
+            [idle replaceObjectsInRange:r withObjectsFromArray:rest];
+            while (n - i > (NSUInteger)keepIdle && (long)(n - i) > keepIdleMax) {
+                const uint64_t eb = nvmtl_sk_bytes(keep[idle[i]]->_tex);
+                if ((long)eb > smallBytes) nvmtl_sk.capCountLarge++;
+                idleBytes -= MIN(idleBytes, eb);
+                nvmtl_sk_drop(keep, idle[i], NVMTL_GONE_CAP); nvmtl_sk.capCountDrops++; i++;
+            }
         }
         capFrom = i;
     }
