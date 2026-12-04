@@ -8,6 +8,8 @@
 //   USER_INTERACTIVE thread. Source A times out; A again right away fails at once ("still running after a timeout");
 //   B and C (big branchy kernels, XLATECAP_BIG branches, 120) time out and leave 2 stuck workers, so D fails at once ("too many stuck workers"). After 5 s every worker
 //   has returned ("returned after", stuck 0) and A translates (times out) again instead of failing fast.
+//   Every timed-out worker drops to QOS_CLASS_BACKGROUND ("dropped to", priority 4 in the log). XLATECAP_NOQOS=1 runs
+//   the same from a plain priority-40 thread (no QoS class): the worker runs at 40 and drops to priority 4.
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -16,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <pthread.h>
 static id<MTLDevice> gDev;
 static NSString *gSrc(unsigned nonce) {
     return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -34,10 +37,12 @@ static NSString *gBigSrc(unsigned nonce, int n) {
     return b;
 }
 static double now_s(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; }
+static void (^gStuckBody)(void);
+static void *stuck_thread(void *arg) { gStuckBody(); return NULL; }
 static int stuck_mode(void) {
     __block int rc = 0;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ @autoreleasepool {
+    gStuckBody = ^{ @autoreleasepool {
         const unsigned base = (unsigned)clock_gettime_nsec_np(CLOCK_REALTIME);
         const int big = getenv("XLATECAP_BIG") ? atoi(getenv("XLATECAP_BIG")) : 120;
         NSString *a = gSrc(base), *b = gBigSrc(base + 1, big), *c = gBigSrc(base + 2, big), *dd = gSrc(base + 3);
@@ -55,7 +60,12 @@ static int stuck_mode(void) {
         nanosleep(&ts, NULL);
         #undef TRY
         dispatch_semaphore_signal(done);
-    } });
+    } };
+    if (getenv("XLATECAP_NOQOS")) {   // a plain priority thread (no QoS class), like WindowServer's own threads
+        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setinheritsched(&at, PTHREAD_EXPLICIT_SCHED);
+        pthread_attr_setschedpolicy(&at, SCHED_OTHER); struct sched_param sp = { .sched_priority = 40 }; pthread_attr_setschedparam(&at, &sp);
+        pthread_t t; pthread_create(&t, &at, stuck_thread, NULL);
+    } else dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), gStuckBody);
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     printf("stuck mode done (check the log)\n");
     return rc;

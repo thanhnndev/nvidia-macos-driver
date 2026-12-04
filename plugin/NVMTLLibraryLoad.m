@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <mach/mach.h>
 #include <os/lock.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -160,7 +161,9 @@ static int nvmtl_xlate_ready(void) {
 // The worker runs at the caller's QoS (WindowServer's main thread must not wait on a default-priority thread under
 // load). A timed-out worker keeps its input's key (a hash of the kind, the AIR text and the variant data) busy until it
 // returns: the same input then fails at once instead of leaving one more spinning thread per call, and past
-// NVMTL_XLATE_STUCK_MAX (default 8) stuck workers every new translate fails at once. Every timeout and every late
+// NVMTL_XLATE_STUCK_MAX (default 8, 2 in WindowServer) stuck workers every new translate fails at once. A timed-out
+// worker drops to QOS_CLASS_BACKGROUND (or priority 4 for a caller without a QoS class), so it does not spin at the
+// caller's priority. Every timeout and every late
 // return logs the stuck count.
 typedef int (^nvmtl_xwork)(uint8_t **out, size_t *len, char *e, size_t elen);
 typedef struct nvmtl_xguard {
@@ -175,6 +178,8 @@ typedef struct nvmtl_xguard {
     _Atomic int abandoned;                             // the caller timed out: the worker owns the key until it returns
     double t0;
     qos_class_t callerQos;
+    dispatch_semaphore_t go;                           // the worker starts once the caller's override is in place
+    pthread_override_t ov;                             // the caller's QoS lent to the worker while the caller waits
 } nvmtl_xguard;
 static pthread_key_t gXguardKey;
 static _Atomic unsigned long long gXguardCalls, gXguardTimeouts, gXguardDirect, gXguardFailFast, gXguardLate;
@@ -200,17 +205,19 @@ static void nvmtl_xguard_release(nvmtl_xguard *g) {
     if (atomic_fetch_sub(&g->refs, 1) != 1) return;
     if (g->out && xlate_free) xlate_free(g->out, g->len);   // only when the caller gave up (it takes out otherwise)
     g->work = nil;
-    g->done = nil;
+    g->done = nil; g->go = nil;
     free(g);
 }
 static void *nvmtl_xguard_main(void *arg) {
     nvmtl_xguard *g = arg;
     pthread_setspecific(gXguardKey, (void *)1);
     pthread_setname_np("nvmtl.translate");
+    if (g->go) dispatch_semaphore_wait(g->go, DISPATCH_TIME_FOREVER);
     static _Atomic int qosLogged;
     if (!atomic_exchange(&qosLogged, 1)) {
         int policy = 0; struct sched_param sp = {0}; pthread_getschedparam(pthread_self(), &policy, &sp);
-        nvlog("translate: worker QoS 0x%x, priority %d (caller QoS 0x%x)", qos_class_self(), sp.sched_priority, g->callerQos);
+        nvlog("translate: worker QoS 0x%x, priority %d (caller QoS 0x%x%s)", qos_class_self(), sp.sched_priority, g->callerQos,
+              g->ov ? ", lent to the worker by an override while the caller waits" : "");
     }
     @autoreleasepool {
         if (g->ntg && xlate_tglen) xlate_tglen(g->tg, g->ntg);   // the translator keeps these per thread
@@ -264,8 +271,10 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
         return rc;
     }
     {   // fail fast: this input is still running after a timeout, or too many workers are stuck
+        // WindowServer keeps at most 2: each stuck worker still burns a core (at background priority, see below)
         static long stuckMax = -1;
-        if (stuckMax < 0) { const char *sm = getenv("NVMTL_XLATE_STUCK_MAX"); long v = sm ? atol(sm) : 8; stuckMax = v < 1 ? 1 : v; }
+        if (stuckMax < 0) { const char *sm = getenv("NVMTL_XLATE_STUCK_MAX");
+            long v = sm ? atol(sm) : (strcmp(getprogname(), "WindowServer") ? 8 : 2); stuckMax = v < 1 ? 1 : v; }
         os_unfair_lock_lock(&gXguardKeysLock);
         const BOOL busy = [gXguardKeys containsObject:@(key)];
         os_unfair_lock_unlock(&gXguardKeysLock);
@@ -293,9 +302,13 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    {   // run at the caller's QoS; a caller without a QoS class (a plain priority thread) passes its policy and priority
+    // Run at the caller's priority while the caller waits, and drop to the background once it gives up (the result is
+    // dropped; a stuck worker must not spin at WindowServer's priority). A caller with a QoS class creates the worker at
+    // QOS_CLASS_BACKGROUND and lends it its own class with a QoS override until the wait ends; a caller without one (a
+    // plain priority thread) passes its policy and priority, and a timeout lowers them with pthread_setschedparam.
+    {
         const qos_class_t qos = qos_class_self(); g->callerQos = qos;
-        if (qos != QOS_CLASS_UNSPECIFIED) pthread_attr_set_qos_class_np(&attr, qos, 0);
+        if (qos != QOS_CLASS_UNSPECIFIED) { pthread_attr_set_qos_class_np(&attr, QOS_CLASS_BACKGROUND, 0); g->go = dispatch_semaphore_create(0); }
         else {
             int policy; struct sched_param sp;
             if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0) {
@@ -308,7 +321,7 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
     const int pe = pthread_create(&th, &attr, nvmtl_xguard_main, g);
     pthread_attr_destroy(&attr);
     if (pe) {                                          // no thread: run here, uncapped
-        g->work = nil; g->done = nil; free(g);
+        g->work = nil; g->done = nil; g->go = nil; free(g);
         atomic_fetch_add(&gXguardDirect, 1);
         if (ntg && xlate_tglen) xlate_tglen(tg, ntg);
         int rc = work(out, len, e, elen);
@@ -316,7 +329,12 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
         return rc;
     }
     atomic_fetch_add(&gXguardCalls, 1);
+    if (g->go) {   // the worker waits on `go`, so it is alive here
+        g->ov = pthread_override_qos_class_start_np(th, g->callerQos, 0);
+        dispatch_semaphore_signal(g->go);
+    }
     if (dispatch_semaphore_wait(g->done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC)) == 0) {
+        if (g->ov) { pthread_override_qos_class_end_np(g->ov); g->ov = NULL; }
         const int rc = g->rc;
         *out = g->out; *len = g->len; g->out = NULL;
         if (elen) strlcpy(e, g->err, elen);
@@ -327,12 +345,24 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, co
     os_unfair_lock_lock(&gXguardKeysLock);
     BOOL stuckNow = dispatch_semaphore_wait(g->done, DISPATCH_TIME_NOW) != 0;   // it may have finished just now
     long stuck;
-    if (stuckNow) { atomic_store(&g->abandoned, 1); [gXguardKeys addObject:@(key)]; stuck = atomic_fetch_add(&gXguardStuck, 1) + 1; }
+    int bgRc = 0, bgPri = -1;
+    if (stuckNow) {
+        atomic_store(&g->abandoned, 1); [gXguardKeys addObject:@(key)]; stuck = atomic_fetch_add(&gXguardStuck, 1) + 1;
+        // Its result is dropped: take back the caller's priority. The worker cannot exit while this lock is held (it
+        // signals done under the lock), so `th` is still valid here.
+        if (g->ov) { bgRc = pthread_override_qos_class_end_np(g->ov); g->ov = NULL; }
+        else { struct sched_param sp = { .sched_priority = 4 }; bgRc = pthread_setschedparam(th, SCHED_OTHER, &sp); }
+        thread_extended_info_data_t ti; mach_msg_type_number_t tc = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(pthread_mach_thread_np(th), THREAD_EXTENDED_INFO, (thread_info_t)&ti, &tc) == KERN_SUCCESS) bgPri = ti.pth_curpri;
+    }
     else stuck = atomic_load(&gXguardStuck);
     os_unfair_lock_unlock(&gXguardKeysLock);
+    if (!stuckNow && g->ov) { pthread_override_qos_class_end_np(g->ov); g->ov = NULL; }   // finished just now
     nvlog("translate FAILED: %s %s timed out after %ld ms (NVMTL_XLATE_TIMEOUT_MS) - the call fails, its thread is left "
           "running (timeout %llu in this process, stuck workers now %ld; the same input fails at once until it returns)",
           what, who.UTF8String ?: "?", ms, n, stuck);
+    if (stuckNow) nvlog("translate: the timed-out worker dropped to %s (rc %d, priority now %d)",
+                        g->callerQos != QOS_CLASS_UNSPECIFIED ? "QOS_CLASS_BACKGROUND (override ended)" : "priority 4 (pthread_setschedparam)", bgRc, bgPri);
     nvmtl_xguard_release(g);                           // the worker frees the context and any late output
     const char *ab = getenv("NVMTL_XLATE_TIMEOUT_ABORT");
     if (ab && ab[0] == '1' && strcmp(getprogname(), "WindowServer")) {
