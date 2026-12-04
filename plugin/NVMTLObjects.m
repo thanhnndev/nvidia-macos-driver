@@ -62,6 +62,7 @@ static int g_bt_status, g_bt_enqueue, g_bt_handler, g_bt_release, g_bt_commit;
 #pragma mark - buffer
 static NSArray *nvmtl_vertex_attributes_for(NVMTLFunction *fn);
 #include <os/lock.h>
+#include "nvmtl_grace.h"
 static os_unfair_lock gManagedLock = OS_UNFAIR_LOCK_INIT;
 static NSHashTable *gManagedDirty;
 static _Atomic int gManagedAny;
@@ -866,14 +867,26 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
 void nvmtl_vk_buffer_retire(nvk_buffer *b);
 - (void)dealloc {
     if (_b.buf && nvmtl_trace_on()) nvtrace("BUFFREE 0x%llx len %zu", (unsigned long long)nvmtl_vk_buffer_address(&_b), _b.size);
-    for (uint32_t k = 0; k < _nbpk; k++) nvmtl_vk_image_destroy(&_bpk[k].img);
-    free(_bpk); _bpk = NULL; _nbpk = 0;
-    nvmtl_vk_buffer_retire(&_b); if (_shadow.buf) nvmtl_vk_buffer_retire(&_shadow);
-    if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
-                    if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
-                    [h nvmtlReleaseSubAllocation:c]; }
-    if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
-                        d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
+    // Everything below frees memory the GPU may still use (nvmtl_grace.h): the parked images, the VkBuffer and its
+    // shadow, the placed heap range and, last, the app's no-copy pages. It runs now when nothing is in flight, else once
+    // every command buffer committed before this death has completed. The block owns copies of the handles; the heap
+    // (placed: _heap, sub-allocated: _subHeap) stays alive with it so its memory is not freed early either.
+    nvmtl_park_t *const bpk = _bpk; const uint32_t nbpk = _nbpk; _bpk = NULL; _nbpk = 0;
+    const nvk_buffer b = _b, sh = _shadow; memset(&_b, 0, sizeof _b); memset(&_shadow, 0, sizeof _shadow);
+    NVMTLHeap *const h = _subHeap, *const ph = _heap; const NSUInteger c = _subCharge, off = _heapOffset; const BOOL placed = _subPlaced;
+    _subHeap = nil; _subCharge = 0; _subPlaced = NO;
+    void (^const d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
+    void *const dp = _hostPtr ?: b.map; const NSUInteger dl = (NSUInteger)(_hostLen ?: b.size);
+    if (!bpk && !b.buf && !sh.buf && !h && !d) return;
+    nvmtl_grace_run(^{
+        nvk_buffer bb = b, ss = sh;
+        for (uint32_t k = 0; k < nbpk; k++) nvmtl_vk_image_destroy(&bpk[k].img);
+        free(bpk);
+        nvmtl_vk_buffer_retire(&bb); if (ss.buf) nvmtl_vk_buffer_retire(&ss);
+        if (h) { if (placed && c) [h nvmtlGiveRange:off length:c]; [h nvmtlReleaseSubAllocation:c]; }
+        (void)ph;
+        if (d) d(dp, dl);
+    }, b.size + sh.size); }
 - (MTLStorageMode)storageMode { return _storage; }
 - (void *)contents { nvmtl_buf_settle(self); return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
@@ -1200,9 +1213,11 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && _vramOn) { nvmtl_vk_buffer_destroy(&_vramBuf); _vramOn = NO; }
     if (!_parent && _hostOn) { nvmtl_vk_buffer_destroy(&_hostBuf); _hostOn = NO; }
     if (_surfOwned && _surf) CFRelease(_surf);
-    if (_subHeap) { NVMTLHeap *h = _subHeap; NSUInteger c = _subCharge; _subHeap = nil; _subCharge = 0;
-                    if (_subPlaced && c) { _subPlaced = NO; [h nvmtlGiveRange:_heapOffset length:c]; }
-                    [h nvmtlReleaseSubAllocation:c]; }
+    // A placed range goes back to its heap only after the GPU is done with it (nvmtl_grace.h): given back at once, the
+    // next placed resource could be written there while a command buffer still reads this texture.
+    if (_subHeap) { NVMTLHeap *const h = _subHeap; const NSUInteger c = _subCharge, off = _heapOffset; const BOOL placed = _subPlaced;
+                    _subHeap = nil; _subCharge = 0; _subPlaced = NO;
+                    nvmtl_grace_run(^{ if (placed && c) [h nvmtlGiveRange:off length:c]; [h nvmtlReleaseSubAllocation:c]; }, 0); }
 }
 - (BOOL)nvmtlSurfaceCopyable {
     size_t rowBytes = (size_t)_i.w * _i.bpp;
@@ -2576,6 +2591,12 @@ static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource) {
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     [cb->_resources addObject:resource];
 }
+// A residency set's allocations as they are now (the app may remove one later; the GPU work still uses it).
+static void nvmtl_retain_residency(NVMTLCommandBuffer *cb, id<MTLResidencySet> r) {
+    if (!r) return;
+    nvmtl_retain_resource(cb, r);
+    for (id a in [r allAllocations]) nvmtl_retain_resource(cb, a);
+}
 
 @implementation NVMTLCounter
 - (NSString *)name { return MTLCommonCounterTimestamp; }
@@ -3443,13 +3464,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     for(NSUInteger k=0;k<r.length;k++) [self setVertexSamplerState:ss[k] lodMinClamp:lo[k] lodMaxClamp:hi[k] atIndex:r.location+k];
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { nvmtl_retain_resource(_cb, r); }
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n {}
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)st { nvtrace("USEHEAPS %lu stages %lu", (unsigned long)n, (unsigned long)st); }
+// useHeap: the heap (and so its memory) lives until this command buffer completes, like a used resource. WAS empty:
+// a heap released right after commit freed memory the GPU still read (upstream 895b7594 / 0e10b0d0 / 5d1953ed).
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) nvmtl_retain_resource(_cb, h[i]); }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)st {
+    for (NSUInteger i = 0; i < n; i++) nvmtl_retain_resource(_cb, h[i]); nvtrace("USEHEAPS %lu stages %lu", (unsigned long)n, (unsigned long)st); }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)st { nvmtl_retain_resource(_cb, r); nvtrace("USERES %s %p usage %lu stages %lu", object_getClassName(r), (__bridge void *)r, (unsigned long)u, (unsigned long)st); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i=0;i<n;i++) nvmtl_retain_resource(_cb,r[i]); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)st { for (NSUInteger i=0;i<n;i++) nvmtl_retain_resource(_cb,r[i]); nvtrace("USERES x%lu usage %lu stages %lu", (unsigned long)n, (unsigned long)u, (unsigned long)st); }
-- (void)useHeap:(id<MTLHeap>)h {}
-- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
+- (void)useHeap:(id<MTLHeap>)h { nvmtl_retain_resource(_cb, h); }
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st { nvmtl_retain_resource(_cb, h); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)textureBarrier { nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
@@ -3693,9 +3717,12 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 - (MTLResourceOptions)resourceOptions { return ((MTLResourceOptions)_storage << MTLResourceStorageModeShift) | (MTLResourceOptions)_cache
                                             | ((MTLResourceOptions)[self hazardTrackingMode] << MTLResourceHazardTrackingModeShift); }
 - (NSUInteger)allocatedSize { return _size; }
-- (void)dealloc { for (uint32_t k = 0; k < _npk; k++) nvmtl_vk_image_destroy(&_pk[k].img);
-                  free(_pk); _pk = NULL; _npk = 0;
-                  nvmtl_vk_heap_destroy(&_hm); free(_fr); _fr = NULL; }
+// The heap's memory waits like a buffer's (nvmtl_grace.h): its resources may be gone, the GPU may not be done with them.
+- (void)dealloc { nvmtl_park_t *const pk = _pk; const uint32_t npk = _npk; _pk = NULL; _npk = 0;
+                  const nvk_heap hm = _hm; memset(&_hm, 0, sizeof _hm); free(_fr); _fr = NULL;
+                  nvmtl_grace_run(^{ nvk_heap m = hm;
+                      for (uint32_t k = 0; k < npk; k++) nvmtl_vk_image_destroy(&pk[k].img);
+                      free(pk); nvmtl_vk_heap_destroy(&m); }, (size_t)_size); }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt offset:(NSUInteger)off {
     if (_type != MTLHeapTypePlacement) { nvlog("heap newBufferWithLength:offset: on a non-placement heap"); return nil; }
     NVMTLBuffer *b = [NVMTLBuffer new];
@@ -4250,7 +4277,7 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
     for (NSUInteger k = 0; k < r.length; k++) [self setBuffer:bs ? bs[k] : nil offset:offs ? offs[k] : 0 attributeStride:sts ? sts[k] : 0 atIndex:r.location + k]; }
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
     nvmtl_stride_dropped(st); [self setBytes:bytes length:len atIndex:i]; }
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])hs count:(NSUInteger)n { (void)hs; (void)n; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])hs count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) nvmtl_retain_resource(_cb, hs[i]); }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s lodMinClamps:(const float *)lo lodMaxClamps:(const float *)hi withRange:(NSRange)r {
     for (NSUInteger k = 0; k < r.length; k++)
         [self setSamplerState:s ? s[k] : nil lodMinClamp:lo ? lo[k] : 0.0f lodMaxClamp:hi ? hi[k] : FLT_MAX atIndex:r.location + k]; }
@@ -4586,7 +4613,7 @@ static void nvmtl_zprobe_drain(void) {
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { nvmtl_retain_resource(_cb, r); }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i=0;i<n;i++) nvmtl_retain_resource(_cb,r[i]); }
-- (void)useHeap:(id<MTLHeap>)h {}
+- (void)useHeap:(id<MTLHeap>)h { nvmtl_retain_resource(_cb, h); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else nvmtl_vk_cmd_barrier(&_cb->_c); }
@@ -4870,8 +4897,9 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     }
     return self;
 }
-- (void)useResidencySet:(id<MTLResidencySet>)r {}
-- (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
+// Residency is implicit here, but the set's allocations must live until this command buffer completes, as Apple's do.
+- (void)useResidencySet:(id<MTLResidencySet>)r { nvmtl_retain_residency(self, r); }
+- (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) nvmtl_retain_residency(self, r[i]); }
 - (NSMutableDictionary *)userDictionary {
     @synchronized ([NVMTLCommandBuffer class]) { if (!_userDictionary) _userDictionary = [NSMutableDictionary new]; return _userDictionary; }
 }
@@ -5099,10 +5127,11 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvlog("queue: background GPU priority hint %lu unavailable; retaining fixed backend priority", (unsigned long)priority);
     return NO;
 }
-- (void)addResidencySet:(id<MTLResidencySet>)r {}
-- (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
-- (void)removeResidencySet:(id<MTLResidencySet>)r {}
-- (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n {}
+// Queue residency sets apply to every command buffer committed on the queue (nvmtlSubmitWithEvents takes them in).
+- (void)addResidencySet:(id<MTLResidencySet>)r { if (!r) return; @synchronized (self) { if (!_resSets) _resSets = [NSMutableArray new]; if (![_resSets containsObject:r]) [_resSets addObject:r]; } }
+- (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self addResidencySet:r[i]]; }
+- (void)removeResidencySet:(id<MTLResidencySet>)r { if (!r) return; @synchronized (self) { [_resSets removeObject:r]; } }
+- (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])r count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self removeResidencySet:r[i]]; }
 - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
 // The backend is down for good once a submit or fence wait fails (nvmtl_vk.c sets g_state -1; no device is made again).
 // WindowServer then got nil from every -commandBuffer: SkyLight's RenderEncoder -> SetScissor -> RenderEncoder retried
@@ -5362,8 +5391,11 @@ static int nvp_fast_off(void) {
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) [(id)self setFragmentSamplerState:s[k] atIndex:r.location + k]; }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [(id)self useResource:r[i] usage:u]; }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)st { for (NSUInteger i = 0; i < n; i++) [(id)self useResource:r[i] usage:u stages:st]; }
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n {}
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)st {}
+// recorded as a use of the heap and replayed into the real encoder, which retains it on the command buffer
+- (void)useHeap:(id<MTLHeap>)h { if (h) [(id)self useResource:(id<MTLResource>)h usage:MTLResourceUsageRead]; }
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st { if (h) [(id)self useResource:(id<MTLResource>)h usage:MTLResourceUsageRead stages:st]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [(id)self useHeap:h[i]]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)st { for (NSUInteger i = 0; i < n; i++) [(id)self useHeap:h[i] stages:st]; }
 @end
 @implementation NVMTLParallelRenderCommandEncoder
 - (id<MTLRenderCommandEncoder>)renderCommandEncoder {
@@ -5652,8 +5684,8 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { [self nvmtlTrack:r]; }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])rs count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i = 0; i < n; i++) [self nvmtlTrack:rs[i]]; }
-- (void)useHeap:(id<MTLHeap>)h {}
-- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])hs count:(NSUInteger)n {}
+- (void)useHeap:(id<MTLHeap>)h { [self nvmtlTrack:h]; }
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])hs count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self nvmtlTrack:hs[i]]; }
 - (void)updateFence:(id<MTLFence>)f {}
 - (void)waitForFence:(id<MTLFence>)f {}
 - (void)insertDebugSignpost:(NSString *)s {}

@@ -547,6 +547,7 @@ static void nvmtl_part_list_surfaces(nvk_cmdbuf *c, NVMTLResSet *res, NSSet *sur
         if (result == -2) {
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:p];
+            _graceHold = YES;   // uncertain: whatever died after this commit stays allocated (nvmtl_grace.h)
         }
     }
     if (!error) {
@@ -565,6 +566,9 @@ static void nvmtl_part_list_surfaces(nvk_cmdbuf *c, NVMTLResSet *res, NSSet *sur
     _executionDone = YES;
     [_completionCondition unlock];
     if (_fsCommitNs) nvmtl_frame_stats_cb(_fsCommitNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    // Its GPU work is done: resources that died after this commit may go once nothing older is in flight. Before the
+    // resource list below is let go, so those deaths do not wait for this command buffer.
+    if (!_graceHold) { const uint64_t g = _graceSeq; _graceSeq = 0; nvmtl_grace_complete(g); }
     [_parts removeAllObjects];
     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
     // buffers it filled, and any resources still listed on it. Apple's command buffers do the same. An app's
@@ -782,6 +786,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (result == -2) {
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:part];
+            _graceHold = YES;
         }
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
@@ -823,6 +828,9 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (_committed) return;
         [self nvmtlReserveQueue];
         _committed = YES;
+        { NSArray *sets; @synchronized (_queue) { sets = [_queue->_resSets copy]; }
+          for (id<MTLResidencySet> r in sets) nvmtl_retain_residency(self, r); }
+        _graceSeq = nvmtl_grace_commit();
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         if (nvmtl_frame_stats_on()) _fsCommitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

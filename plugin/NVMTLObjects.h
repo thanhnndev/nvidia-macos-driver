@@ -257,9 +257,11 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLFunction () { @public id _sassKernel; } @end
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
+@interface NVMTLCommandQueue () { @public NSMutableArray *_resSets; } @end   // addResidencySet
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
 @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
 @interface NVMTLCommandBuffer () { @public uint64_t _fsCommitNs; } @end
+@interface NVMTLCommandBuffer () { @public uint64_t _graceSeq; BOOL _graceHold; } @end   // nvmtl_grace.h
 // NVMTL_FRAME_STATS=1: every 5 s, command buffers committed, commit -> completed latency, and surface-in copies
 // (count, time) for this process. Lag diagnosis (Photo Booth camera preview, docs/890M-TRACE.md).
 int nvmtl_frame_stats_on(void);
