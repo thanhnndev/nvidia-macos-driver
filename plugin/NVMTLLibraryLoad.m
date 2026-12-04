@@ -12,6 +12,8 @@
 #include <dlfcn.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <os/lock.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -155,6 +157,11 @@ static int nvmtl_xlate_ready(void) {
 // The stuck thread still burns a core: NVMTL_XLATE_TIMEOUT_ABORT=1 (opt-in, never in WindowServer) aborts the
 // process instead, so launchd starts a clean one. A normal CA pipeline translates in 0.1-0.2 s; the largest
 // RenderBox shaders took up to 10 s before the 2026-12 translator cut.
+// The worker runs at the caller's QoS (WindowServer's main thread must not wait on a default-priority thread under
+// load). A timed-out worker keeps its input's key (a hash of the kind, the AIR text and the variant data) busy until it
+// returns: the same input then fails at once instead of leaving one more spinning thread per call, and past
+// NVMTL_XLATE_STUCK_MAX (default 8) stuck workers every new translate fails at once. Every timeout and every late
+// return logs the stuck count.
 typedef int (^nvmtl_xwork)(uint8_t **out, size_t *len, char *e, size_t elen);
 typedef struct nvmtl_xguard {
     _Atomic int refs;
@@ -164,9 +171,31 @@ typedef struct nvmtl_xguard {
     int rc;
     uint8_t *out; size_t len;
     char err[1024];
+    uint64_t key;
+    _Atomic int abandoned;                             // the caller timed out: the worker owns the key until it returns
+    double t0;
+    qos_class_t callerQos;
 } nvmtl_xguard;
 static pthread_key_t gXguardKey;
-static _Atomic unsigned long long gXguardCalls, gXguardTimeouts, gXguardDirect;
+static _Atomic unsigned long long gXguardCalls, gXguardTimeouts, gXguardDirect, gXguardFailFast, gXguardLate;
+static _Atomic long gXguardStuck;                      // workers still running after their caller gave up
+static os_unfair_lock gXguardKeysLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableSet<NSNumber *> *gXguardKeys;          // keys of those workers
+static double nvmtl_xguard_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static uint64_t nvmtl_xguard_hash(uint64_t h, const void *p, size_t n) {   // FNV-1a, 64 bit
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+/* Key of one translate input: the kind, the source text and the variant bytes (constants, sampler JSON, lengths). */
+static uint64_t nvmtl_xlate_key(const char *what, NSString *src, const void *extra, size_t extraLen) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = nvmtl_xguard_hash(h, what, strlen(what) + 1);
+    const char *u = src.UTF8String;
+    if (u) h = nvmtl_xguard_hash(h, u, strlen(u) + 1);
+    if (extra && extraLen) h = nvmtl_xguard_hash(h, extra, extraLen);
+    return h;
+}
 static void nvmtl_xguard_release(nvmtl_xguard *g) {
     if (atomic_fetch_sub(&g->refs, 1) != 1) return;
     if (g->out && xlate_free) xlate_free(g->out, g->len);   // only when the caller gave up (it takes out otherwise)
@@ -178,12 +207,30 @@ static void *nvmtl_xguard_main(void *arg) {
     nvmtl_xguard *g = arg;
     pthread_setspecific(gXguardKey, (void *)1);
     pthread_setname_np("nvmtl.translate");
+    static _Atomic int qosLogged;
+    if (!atomic_exchange(&qosLogged, 1)) {
+        int policy = 0; struct sched_param sp = {0}; pthread_getschedparam(pthread_self(), &policy, &sp);
+        nvlog("translate: worker QoS 0x%x, priority %d (caller QoS 0x%x)", qos_class_self(), sp.sched_priority, g->callerQos);
+    }
     @autoreleasepool {
         if (g->ntg && xlate_tglen) xlate_tglen(g->tg, g->ntg);   // the translator keeps these per thread
         g->rc = g->work(&g->out, &g->len, g->err, sizeof g->err);
         if (g->ntg && xlate_tglen) xlate_tglen(NULL, 0);
     }
+    // Late return after the caller gave up: free the key and count the thread as no longer stuck. The caller sets
+    // `abandoned` before it adds the key, under the same lock, so the key is never left behind.
+    // (done is signalled under the lock too, so the caller's "finished just now?" check and this one agree.)
+    os_unfair_lock_lock(&gXguardKeysLock);
+    const int late = atomic_load(&g->abandoned);
+    long stuck = 0;
+    if (late) { [gXguardKeys removeObject:@(g->key)]; stuck = atomic_fetch_sub(&gXguardStuck, 1) - 1; }
     dispatch_semaphore_signal(g->done);
+    os_unfair_lock_unlock(&gXguardKeysLock);
+    if (late) {
+        atomic_fetch_add(&gXguardLate, 1);
+        nvlog("translate: a timed-out translate returned after %.1f s (rc %d, result dropped) - stuck workers now %ld",
+              nvmtl_xguard_now() - g->t0, g->rc, stuck);
+    }
     nvmtl_xguard_release(g);
     return NULL;
 }
@@ -195,11 +242,12 @@ static long nvmtl_xlate_timeout_ms(void) {
 /* Runs one translator call under the cap. `work` must not capture caller stack memory: it gets its own out/len/err
  * and may outlive the caller. tg/ntg: threadgroup lengths to set on the worker (the caller's own setting is not
  * seen there). Returns work's rc, or -1 with "translate timed out" in e. */
-static int nvmtl_xlate_guarded(const char *what, NSString *who, const uint32_t *tg, uint32_t ntg, nvmtl_xwork work,
-                               uint8_t **out, size_t *len, char *e, size_t elen) {
+static int nvmtl_xlate_guarded(const char *what, NSString *who, uint64_t key, const uint32_t *tg, uint32_t ntg,
+                               nvmtl_xwork work, uint8_t **out, size_t *len, char *e, size_t elen) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         pthread_key_create(&gXguardKey, NULL);
+        gXguardKeys = [NSMutableSet set];
         long ms = nvmtl_xlate_timeout_ms();
         const char *ab = getenv("NVMTL_XLATE_TIMEOUT_ABORT");
         nvlog("translate: wall-clock cap %ld ms per call (NVMTL_XLATE_TIMEOUT_MS, 0 = off)%s", ms,
@@ -215,8 +263,28 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, const uint32_t *
         if (ntg && xlate_tglen && !pthread_getspecific(gXguardKey)) xlate_tglen(NULL, 0);
         return rc;
     }
+    {   // fail fast: this input is still running after a timeout, or too many workers are stuck
+        static long stuckMax = -1;
+        if (stuckMax < 0) { const char *sm = getenv("NVMTL_XLATE_STUCK_MAX"); long v = sm ? atol(sm) : 8; stuckMax = v < 1 ? 1 : v; }
+        os_unfair_lock_lock(&gXguardKeysLock);
+        const BOOL busy = [gXguardKeys containsObject:@(key)];
+        os_unfair_lock_unlock(&gXguardKeysLock);
+        const long stuck = atomic_load(&gXguardStuck);
+        if (busy || stuck >= stuckMax) {
+            const unsigned long long ff = atomic_fetch_add(&gXguardFailFast, 1) + 1;
+            if (ff <= 16 || (ff & (ff - 1)) == 0)
+                nvlog("translate FAILED: %s %s not started - %s (stuck workers %ld, NVMTL_XLATE_STUCK_MAX %ld; fail-fast %llu)",
+                      what, who.UTF8String ?: "?", busy ? "the same input is still running after a timeout" : "too many stuck workers",
+                      stuck, stuckMax, ff);
+            if (elen) snprintf(e, elen, "translate not started: %s", busy ? "the same input timed out and is still running"
+                                                                           : "too many timed-out translates still running");
+            return -1;
+        }
+    }
     nvmtl_xguard *g = calloc(1, sizeof *g);
     if (!g) return work(out, len, e, elen);
+    g->key = key;
+    g->t0 = nvmtl_xguard_now();
     atomic_store(&g->refs, 2);
     g->done = dispatch_semaphore_create(0);
     g->work = [work copy];
@@ -225,6 +293,18 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, const uint32_t *
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    {   // run at the caller's QoS; a caller without a QoS class (a plain priority thread) passes its policy and priority
+        const qos_class_t qos = qos_class_self(); g->callerQos = qos;
+        if (qos != QOS_CLASS_UNSPECIFIED) pthread_attr_set_qos_class_np(&attr, qos, 0);
+        else {
+            int policy; struct sched_param sp;
+            if (pthread_getschedparam(pthread_self(), &policy, &sp) == 0) {
+                pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+                pthread_attr_setschedpolicy(&attr, policy);
+                pthread_attr_setschedparam(&attr, &sp);
+            }
+        }
+    }
     const int pe = pthread_create(&th, &attr, nvmtl_xguard_main, g);
     pthread_attr_destroy(&attr);
     if (pe) {                                          // no thread: run here, uncapped
@@ -244,8 +324,15 @@ static int nvmtl_xlate_guarded(const char *what, NSString *who, const uint32_t *
         return rc;
     }
     const unsigned long long n = atomic_fetch_add(&gXguardTimeouts, 1) + 1;
+    os_unfair_lock_lock(&gXguardKeysLock);
+    BOOL stuckNow = dispatch_semaphore_wait(g->done, DISPATCH_TIME_NOW) != 0;   // it may have finished just now
+    long stuck;
+    if (stuckNow) { atomic_store(&g->abandoned, 1); [gXguardKeys addObject:@(key)]; stuck = atomic_fetch_add(&gXguardStuck, 1) + 1; }
+    else stuck = atomic_load(&gXguardStuck);
+    os_unfair_lock_unlock(&gXguardKeysLock);
     nvlog("translate FAILED: %s %s timed out after %ld ms (NVMTL_XLATE_TIMEOUT_MS) - the call fails, its thread is left "
-          "running (timeout %llu in this process)", what, who.UTF8String ?: "?", ms, n);
+          "running (timeout %llu in this process, stuck workers now %ld; the same input fails at once until it returns)",
+          what, who.UTF8String ?: "?", ms, n, stuck);
     nvmtl_xguard_release(g);                           // the worker frees the context and any late output
     const char *ab = getenv("NVMTL_XLATE_TIMEOUT_ABORT");
     if (ab && ab[0] == '1' && strcmp(getprogname(), "WindowServer")) {
@@ -945,7 +1032,7 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
         if (hit) { gSpvHit++; nvmtl_cache_touch(spvp.fileSystemRepresentation); }
         else {
             gSpvMiss++;
-            if (nvmtl_xlate_guarded("library entry", name, NULL, 0, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
+            if (nvmtl_xlate_guarded("library entry", name, nvmtl_xlate_key("library entry", ll, stage.UTF8String, strlen(stage.UTF8String)), NULL, 0, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
                     return xlate(ll.UTF8String, stage.UTF8String, o, n, er, el); }, &spv, &spvn, err, sizeof err) != 0) {
                 nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
             }
@@ -1286,7 +1373,11 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
     const uint8_t **cPay = (const uint8_t **)(void *)(cSz + n);
     uint8_t *cBytes = (uint8_t *)(cPay + n);
     for (size_t i = 0; i < n; i++) { cIdx[i] = idx[i]; cSz[i] = sizes[i]; memcpy(cBytes, payloads[i], sizes[i]); cPay[i] = cBytes; cBytes += sizes[i]; }
-    if (nvmtl_xlate_guarded("function constants", stage, NULL, 0, ^int(uint8_t **o, size_t *on, char *er, size_t el) {
+    // key: the indices, sizes and payload bytes of the constants (not the payload pointers, which change every call)
+    uint64_t fcKey = nvmtl_xlate_key("function constants", ll, stage.UTF8String, strlen(stage.UTF8String));
+    fcKey = nvmtl_xguard_hash(fcKey, cIdx, n * 2 * sizeof(uint32_t));
+    fcKey = nvmtl_xguard_hash(fcKey, cPay + n, total);
+    if (nvmtl_xlate_guarded("function constants", stage, fcKey, NULL, 0, ^int(uint8_t **o, size_t *on, char *er, size_t el) {
             (void)fcCopy;
             return xlate_fc(ll.UTF8String, stage.UTF8String, cIdx, cSz, cPay, n, o, on, er, el); },
             &out, &out_len, e, sizeof e) != 0) {
@@ -1818,10 +1909,12 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
     // Threadgroup lengths are set on the translating thread by nvmtl_xlate_guarded (the translator keeps them per thread).
     NSData *data = nil; uint8_t *out=NULL; size_t len=0; char e[1024]={0};
     NSString *air = fn->_air, *stage = fn->_stage;
+    // guard key: the AIR, the stage and the threadgroup lengths; each branch adds its variant data
+    uint64_t vKey = nvmtl_xguard_hash(nvmtl_xlate_key("variant", air, stage.UTF8String, strlen(stage.UTF8String)), lens, high * sizeof *lens);
     if (states.count) {
         NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"samplers":states,@"constants":fn->_fc ?: @{}} options:NSJSONWritingSortedKeys error:NULL];
         NSString *s=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
-        if(nvmtl_xlate_guarded("sampler variant", fn->_fname, lens, high, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
+        if(nvmtl_xlate_guarded("sampler variant", fn->_fname, nvmtl_xguard_hash(vKey, json.bytes, json.length), lens, high, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
                return xlate_sampler(air.UTF8String,stage.UTF8String,s.UTF8String,o,n,er,el); }, &out,&len,e,sizeof e)) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len); }
     } else if (fn->_fc.count) {
@@ -1851,14 +1944,18 @@ NSData *nvmtl_translate_variant_uncached(NVMTLFunction *fn, NSDictionary *states
                 nvlog("ZFC idx %-4u size %-2u bytes %s", idx[nfc-1], sz[nfc-1], fx);
             }
         }
-        if(nvmtl_xlate_guarded("constant variant", fn->_fname, lens, high, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
+        for (size_t q = 0; q < nfc; q++) {
+            vKey = nvmtl_xguard_hash(vKey, &idx[q], sizeof idx[q]); vKey = nvmtl_xguard_hash(vKey, &sz[q], sizeof sz[q]);
+            vKey = nvmtl_xguard_hash(vKey, bytes[q], sz[q]);
+        }
+        if(nvmtl_xlate_guarded("constant variant", fn->_fname, vKey, lens, high, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
                (void)packed;   // keeps idx/sz/pay alive for the worker
                return xlate_fc(air.UTF8String,stage.UTF8String,idx,sz,pay,nfc,o,n,er,el); }, &out,&len,e,sizeof e)) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len);
                nvlog("threadgroup variant: %s re-specialized with %zu constant(s) -> %lu B",
                      fn->_fname.UTF8String, nfc, (unsigned long)data.length); }
     } else {
-        if(nvmtl_xlate_guarded("threadgroup variant", fn->_fname, lens, high, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
+        if(nvmtl_xlate_guarded("threadgroup variant", fn->_fname, vKey, lens, high, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
                return xlate(air.UTF8String,stage.UTF8String,o,n,er,el); }, &out,&len,e,sizeof e)) { if(err)*err=@(e); }
         else { data=[NSData dataWithBytes:out length:len]; xlate_free(out,len); }
     }
@@ -1891,7 +1988,8 @@ NSData *nvmtl_translate_samplers(NVMTLFunction *fn, NSDictionary *states, NSStri
     NSString *s=[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
     uint8_t *out=NULL;size_t len=0;char e[1024]={0};
     NSString *air = fn->_air, *stage = fn->_stage;
-    if(nvmtl_xlate_guarded("sampler pipeline", fn->_fname, NULL, 0, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
+    const uint64_t spKey = nvmtl_xguard_hash(nvmtl_xlate_key("sampler pipeline", air, stage.UTF8String, strlen(stage.UTF8String)), json.bytes, json.length);
+    if(nvmtl_xlate_guarded("sampler pipeline", fn->_fname, spKey, NULL, 0, ^int(uint8_t **o, size_t *n, char *er, size_t el) {
            return xlate_sampler(air.UTF8String,stage.UTF8String,s.UTF8String,o,n,er,el); }, &out,&len,e,sizeof e)) {if(err)*err=@(e);return nil;}
     NSData *data=[NSData dataWithBytes:out length:len];xlate_free(out,len);return data;
 }
